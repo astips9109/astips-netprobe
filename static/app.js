@@ -1401,6 +1401,121 @@ sudo netprobe --listen 5210 --agent-token &lt;TOKEN&gt; \\
   $$('[data-chk]').forEach(b => b.click());
 };
 
+// ------------------------------------------------------------------ software update
+VIEWS.update = async el => {
+  el.innerHTML = `<h1>Software update</h1><p class="sub">Find newer NetProbe versions and upgrade this probe and its agents. Results, settings and certificates are kept; the previous version is backed up and can be restored.</p>
+    <div class="grid2"><div><div class="card" id="upMain"><div class="muted">loading…</div></div><div class="card" id="upProg" hidden></div></div>
+    <div><div class="card" id="upFleet"></div><div class="card" id="upOffline"></div><div class="card" id="upBackups"></div></div></div>`;
+  let s;
+  try { s = await api('/api/update'); } catch (e) { $('#upMain').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  const draw = s => {
+    const c = s.last_check;
+    const state = c ? c.error ? `${chip('fail').replace('FAIL', 'CHECK FAILED')} <span class="muted">${esc(c.error)}</span>`
+      : c.available ? `${chip('warn').replace('WARN', 'UPDATE AVAILABLE')}` : `${chip('pass').replace('PASS', 'UP TO DATE')}` : '<span class="muted">not checked yet</span>';
+    const blocked = s.mode === 'files' && !s.writable ? `<div class="muted" style="margin-top:8px">✕ NetProbe cannot write to <span class="mono">${esc(s.app_dir)}</span>: run it as root to install updates.</div>` : '';
+    $('#upMain').innerHTML = `<div class="upd-ver"><div><div class="muted">Installed</div><div class="v">v${esc(s.current)}</div></div>
+        <div><div class="muted">Latest</div><div class="v">${c && c.latest ? 'v' + esc(c.latest) : '–'}</div></div><div>${state}</div></div>
+      ${c && c.latest ? `<div class="muted" style="margin-top:8px">${esc(c.name || '')} · ${esc(c.source || '')}${c.published ? ' · published ' + esc(new Date(c.published).toLocaleString()) : ''}${c.url ? ` · <a href="${esc(c.url)}" target="_blank" rel="noopener">details</a>` : ''} · checked ${ago(c.checked)}</div>` : ''}
+      ${c && c.available && c.notes ? `<h3>What's new</h3><div class="upd-notes log">${esc(c.notes)}</div>` : ''}
+      ${blocked}
+      <div class="actions" style="margin-top:14px"><button class="btn" id="upCheck">Check for updates</button>
+        ${c && c.available ? `<button class="btn primary" id="upGo" ${s.mode === 'files' && !s.writable ? 'disabled' : ''}>Update to v${esc(c.latest)}</button>` : ''}</div>
+      <label style="display:flex;gap:8px;align-items:center;margin-top:14px"><input type="checkbox" id="upAuto" style="width:auto" ${s.auto_check ? 'checked' : ''}> Check automatically once a day</label>
+      <div class="muted" style="margin-top:6px">Checks contact only GitHub (${esc(s.repo)}) and send nothing about this probe, its tests or results. Install mode: ${s.mode === 'git' ? 'git checkout (updates with <span class="mono">git pull</span>)' : 'files in <span class="mono">' + esc(s.app_dir) + '</span>'}.</div>`;
+    $('#upCheck').onclick = async () => { $('#upCheck').disabled = true; $('#upCheck').textContent = 'Checking…'; try { draw(await api('/api/update?refresh=1')); refreshSide(); } catch (e) { alert(e.message); $('#upCheck').disabled = false; } };
+    $('#upAuto').onchange = e => api('/api/settings', { method: 'POST', body: { update_auto_check: e.target.checked } });
+    const go = $('#upGo');
+    if (go) go.onclick = async () => {
+      if (!confirm(`Update NetProbe to v${c.latest}?\n\nThe portal restarts and is unavailable for a few seconds. Running tests must finish first.`)) return;
+      try { follow(await api('/api/update/start', { method: 'POST', body: { version: c.latest } })); } catch (e) { alert(e.message); }
+    };
+    if (s.state && ['running', 'restarting'].includes(s.state.status)) follow(s.state);
+    else if (s.state && s.state.status === 'failed') showProg(s.state);
+    // backups
+    $('#upBackups').innerHTML = `<h3 style="margin-top:0">Previous versions</h3>${s.backups.length ? `<div class="tablewrap"><table><tr><th>Version</th><th>Backed up</th><th class="num">Size</th><th></th></tr>
+      ${s.backups.map(b => `<tr><td>v${esc(b.version)}</td><td>${esc(fmtTime(b.created))}</td><td class="num">${fmt(b.size / 1048576, 1)} MB</td>
+        <td>${s.mode === 'files' ? `<button class="btn sm" data-restore="${esc(b.name)}">Restore</button>` : ''}</td></tr>`).join('')}</table></div>`
+      : '<div class="empty">No backups yet. One is made automatically before every update.</div>'}`;
+    $$('[data-restore]').forEach(b => b.onclick = async () => {
+      if (!confirm(`Go back to this backup? NetProbe restarts with the version it contains.`)) return;
+      try { follow(await api('/api/update/rollback', { method: 'POST', body: { name: b.dataset.restore } })); } catch (e) { alert(e.message); }
+    });
+    // offline
+    $('#upOffline').innerHTML = `<h3 style="margin-top:0">Offline upgrade</h3><div class="muted">For probes without internet access: upload a NetProbe release archive (the <b>Source code (tar.gz)</b> or <b>zip</b> of a GitHub release).</div>
+      ${s.upload_allowed ? `<div class="actions" style="margin-top:10px"><input type="file" id="upFile" accept=".tar.gz,.tgz,.zip"><button class="btn" id="upSend">Upload and install</button></div>`
+      : '<div class="muted" style="margin-top:8px">! Uploads install code, so they are accepted only when the portal has a login (<span class="mono">--auth</span>) or from this probe itself.</div>'}`;
+    const send = $('#upSend');
+    if (send) send.onclick = async () => {
+      const f = $('#upFile').files[0];
+      if (!f) return alert('Choose an archive first');
+      const fd = new FormData(); fd.append('file', f);
+      send.disabled = true; send.textContent = 'Uploading…';
+      const r = await fetch('/api/update/upload', { method: 'POST', body: fd }); const j = await r.json().catch(() => ({}));
+      send.disabled = false; send.textContent = 'Upload and install';
+      if (!r.ok) return alert(j.error || r.statusText);
+      follow(j);
+    };
+  };
+  const showProg = st => {
+    const p = $('#upProg'); p.hidden = false;
+    const head = { running: chip('running').replace('RUNNING', 'UPDATING'), restarting: chip('running').replace('RUNNING', 'RESTARTING'), failed: chip('fail').replace('FAIL', 'FAILED'), done: chip('pass').replace('PASS', 'DONE') }[st.status] || '';
+    p.innerHTML = `<h3 style="margin-top:0">Update ${head}</h3><pre class="log">${esc((st.log || []).join('\n'))}</pre>${st.error ? `<div class="muted">The running version is unchanged.</div>` : ''}`;
+  };
+  let following = false;
+  const follow = async st => {
+    showProg(st);
+    if (following) return; following = true;
+    const old = INFO.version;
+    for (let i = 0; i < 300; i++) {
+      await new Promise(r => setTimeout(r, 1000));
+      if (st.status === 'restarting') {
+        try {
+          const inf = await fetch('/api/info').then(r => r.ok ? r.json() : null);
+          if (inf && (inf.version !== old || i > 20)) { showProg({ ...st, status: 'done', log: [...st.log, `NetProbe is back: v${inf.version}`] }); setTimeout(() => location.reload(), 1500); return; }
+        } catch (e) { /* restarting */ }
+        continue;
+      }
+      try { st = (await api('/api/update')).state; } catch (e) { continue; }
+      showProg(st);
+      if (st.status === 'failed') { following = false; return; }
+    }
+  };
+  draw(s);
+  // agent fleet
+  const ags = await api('/api/agents').catch(() => []);
+  $('#upFleet').innerHTML = `<h3 style="margin-top:0">Agents</h3>${ags.length ? `<div class="muted">This portal downloads each release once and sends it to the agent, so agents need no internet access.</div><div class="tablewrap"><table><tr><th>Agent</th><th>Version</th><th>Status</th><th></th></tr>
+    ${ags.map(a => `<tr data-ag="${a.id}"><td><b>${esc(a.name)}</b></td><td data-v>${a.last_info ? 'v' + esc(a.last_info.version) : '–'}</td><td data-st><span class="muted">checking…</span></td><td data-b></td></tr>`).join('')}</table></div>`
+    : '<div class="empty">No agents registered.</div>'}`;
+  const latest = () => s.last_check && !s.last_check.error ? s.last_check.latest : null;
+  const newer = (a, b) => { const p = x => String(x).split('.').map(Number); const [x, y] = [p(a), p(b)]; for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; };
+  for (const a of ags) {
+    const tr = $(`tr[data-ag="${a.id}"]`);
+    const refresh = async () => {
+      try {
+        const r = await api(`/api/update?agent=${a.id}`);
+        $('[data-v]', tr).textContent = 'v' + r.current;
+        const st = r.state || {};
+        if (['running', 'restarting'].includes(st.status)) { $('[data-st]', tr).innerHTML = chip('running').replace('RUNNING', st.status.toUpperCase()); $('[data-b]', tr).innerHTML = ''; return true; }
+        const L = latest();
+        if (st.status === 'failed') $('[data-st]', tr).innerHTML = `${chip('fail').replace('FAIL', 'FAILED')} <span class="muted">${esc(st.error)}</span>`;
+        else $('[data-st]', tr).innerHTML = L ? (newer(L, r.current) ? chip('warn').replace('WARN', 'OUTDATED') : chip('pass').replace('PASS', 'UP TO DATE')) : '<span class="muted">check this portal first</span>';
+        $('[data-b]', tr).innerHTML = L && newer(L, r.current) ? `<button class="btn sm">Update to v${esc(L)}</button>` : '';
+        const b = $('button', $('[data-b]', tr));
+        if (b) b.onclick = async () => {
+          if (!confirm(`Update agent ${a.name} to v${L}? It restarts and is unavailable for a few seconds.`)) return;
+          b.disabled = true; b.textContent = 'Sending…';
+          try { await api('/api/update/start', { method: 'POST', body: { agent: a.id } }); } catch (e) { alert(e.message); b.disabled = false; b.textContent = `Update to v${L}`; return; }
+          for (let i = 0; i < 120; i++) { await new Promise(r => setTimeout(r, 2000)); if (!$(`tr[data-ag="${a.id}"]`)) return; if (await refresh() === false) return; }
+        };
+        return false;
+      } catch (e) { $('[data-st]', tr).innerHTML = st_off(e); $('[data-b]', tr).innerHTML = ''; return true; }
+    };
+    const st_off = e => /HTTP 404/.test(e.message) ? (api(`/api/agents/${a.id}/check`, { method: 'POST' }).then(r => { if (r.ok) $('[data-v]', tr).textContent = 'v' + r.info.version; }).catch(() => {}),
+      '<span class="muted">! this version cannot be updated remotely: update it once on the agent itself</span>') : `${chip('fail').replace('FAIL', 'OFFLINE')} <span class="muted">${esc(e.message)}</span>`;
+    refresh();
+  }
+};
+
 // ------------------------------------------------------------------ about & legal
 VIEWS.about = el => {
   el.innerHTML = `<div class="card" style="max-width:860px"><div style="background:#010f1a;border-radius:8px;padding:18px;text-align:center"><img src="/static/logo.png" alt="AST-IP Solutions" style="max-width:420px;width:100%"></div>
@@ -1417,11 +1532,12 @@ async function refreshSide() {
     INFO = i;
     $('#ver').textContent = 'v' + i.version;
     const b = $('#alertBadge'); b.hidden = !i.active_alerts; b.textContent = i.active_alerts;
+    const u = $('#updBadge'); u.hidden = !i.update_available; u.title = i.update_available ? 'v' + i.update_available + ' is available' : '';
     $('#sideFoot').innerHTML = `<div><b>${esc(i.hostname)}</b></div><div>${i.root ? 'root ✓' : 'not root'} · ${i.servers.filter(s => s.running).length} listener(s)</div><div>${i.active_jobs.length} test(s) running</div><div style="margin-top:6px">${esc(i.copyright)}</div>`;
   } catch (e) { $('#sideFoot').textContent = 'portal offline'; }
 }
 const rendered = {};
-const ALWAYS = ['dashboard', 'reports', 'topology', 'monitors', 'alerts', 'agents', 'about', 'simulator', 'integrations', 'assistant'];
+const ALWAYS = ['dashboard', 'reports', 'topology', 'monitors', 'alerts', 'agents', 'about', 'simulator', 'integrations', 'assistant', 'update'];
 function route() {
   const [v, arg] = (location.hash || '#dashboard').slice(1).split('/');
   const name = VIEWS[v] ? v : 'dashboard';

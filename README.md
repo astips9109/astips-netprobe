@@ -95,6 +95,7 @@ Then browse to `http://<kali-ip>:8080`.
 | `--sim-tcp 22,3389,8000-8010` | Extra TCP ports the simulator accepts |
 | `--sim-snmp-community C` | SNMP community the simulated agent answers (better: set `NETPROBE_SIM_SNMP_COMMUNITY`) |
 | `--sim-opt dhcp_KEY=VALUE` | DHCP simulator settings (repeatable): `dhcp_pool=10.9.0.100-10.9.0.150`, `dhcp_router`, `dhcp_dns`, `dhcp_option150=10.0.0.5`, `dhcp_option43=10.0.0.20` (WLC list) or `0x…` hex, `dhcp_mode=local` + `dhcp_interface=eth1` |
+| `--update-repo OWNER/REPO` | GitHub repository the update checker looks in (default `astips9109/astips-netprobe`) |
 | `--mcp-token T` | Enable the MCP endpoint with this token, 24+ chars (better: set `NETPROBE_MCP_TOKEN`, or generate one in the portal) |
 
 Run as root (or with `CAP_NET_RAW`) for native ICMP and parallel traceroute. Without root, ICMP and traceroute fall back to the system `ping` / `traceroute`.
@@ -138,6 +139,31 @@ Tools: `get_probe_info`, `list_results`, `get_result`, `list_alerts`, `list_moni
 2. In the central portal, go to **Manage → Agents → Add agent**, enter `http(s)://<agent>:8080` and the same token (the page can generate one). Press **Check**.
 3. Every test page now has a **Run from** selector, and monitors can be pinned to an agent. Results are stored centrally and tagged with the agent's name.
 
+## Software updates
+
+**Manage → Software update** shows the installed and latest versions, what changed, and an **Update** button. A **NEW** badge appears in the sidebar when a newer version is out.
+
+- **Where versions come from:** the latest GitHub release of the repository. While no release is published, the version on the `main` branch is used, pinned to the exact commit that was checked.
+- **Automatic check:** once a day (first check a minute after start). It contacts only GitHub and sends nothing about the probe. Turn it off on the same page.
+- **What an update does:**
+  1. Downloads the exact release or commit that was checked.
+  2. Checks that the archive is NetProbe, that the version is newer, and that the new version starts on this probe.
+  3. Backs up the running version to `data/updates/`. The last 3 backups are kept.
+  4. Replaces the program files and restarts NetProbe in place. Under systemd the service stays up.
+
+  Results, settings, certificates and the database are never touched. If any step fails, the running version is left as it was.
+- **Restoring:** **Previous versions → Restore** goes back to a backup.
+- **Offline probes:** upload a release archive (GitHub's *Source code (tar.gz)* or *zip*) under **Offline upgrade**. Because an upload installs code, it is accepted only when the portal has a login (`--auth`), from the probe itself, or from a central portal using the agent token.
+- **Agents:** the page lists every agent's version. **Update** has the central portal download the release once and send it to the agent, so branch probes don't need internet access. Agents must already run v2.1.0 or later; update older ones once on the probe itself.
+- **Git checkouts:** a probe run from a `git clone` updates with `git pull --ff-only`. Local changes must be committed or discarded first.
+- **Requirements:**
+  - Tests in progress must finish before an update starts.
+  - In-place updates need NetProbe to run as root, or as the owner of its install folder (`/opt/netprobe`).
+
+To publish a version: bump `__version__` in `netprobe/__init__.py`, push, and create a GitHub release tagged `v<version>`. The release notes are shown on the update page.
+
+![Software update](docs/update.png)
+
 ## Reading results
 
 - **QoS:** "re-marked 46 → 0" means EF was bleached somewhere on the forward path. The far end replies with the DSCP it *received*, so the return path column shows whether the return direction keeps that value.
@@ -165,6 +191,7 @@ TCP and UDP tests use a small header (`NPRB` magic). UDP probes carry a sequence
 - The simulated DHCP server answers only relayed requests unless you name a local interface, so it cannot hand out addresses on its own segment by accident.
 - The simulated RTP echo answers only addresses that set up a SIP call.
 - DHCP tests and the DHCP simulator need root (ports 67/68).
+- Updates are downloaded over HTTPS from GitHub only. Offline uploads install code, so protect the portal with `--auth`.
 - Flood mode can congest production links: only run it in agreed maintenance windows.
 - Monitors must keep their parameters (including a RADIUS secret, if any) so they can run again. They live in the SQLite database, which is created with permissions 600. Use a dedicated test account and secret for RADIUS monitors.
 

@@ -34,6 +34,35 @@ def call(agent, method, path, body=None, timeout=15):
         raise RuntimeError("agent %s unreachable: %s" % (agent["name"], getattr(e, "reason", e)))
 
 
+def upload(agent, path, filename, fields=None, timeout=300):
+    """POST a file to an agent as multipart/form-data (used to push a software update)."""
+    import secrets
+    b = "----netprobe" + secrets.token_hex(12)
+    head = b"".join(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (b, k, v)).encode()
+                    for k, v in (fields or {}).items())
+    head += ("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
+             "Content-Type: application/octet-stream\r\n\r\n" % (b, filename)).encode()
+    with open(path, "rb") as f:
+        data = head + f.read() + ("\r\n--%s--\r\n" % b).encode()
+    url = agent["url"].rstrip("/") + "/api/update/upload"
+    req = urllib.request.Request(url, data=data, method="POST", headers={
+        "Content-Type": "multipart/form-data; boundary=" + b, "Authorization": "Bearer %s" % (agent.get("token") or "")})
+    ctx = ssl.create_default_context()
+    if not agent.get("verify_tls", 1):
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error")
+        except ValueError:
+            msg = None
+        raise RuntimeError("agent %s: HTTP %d %s" % (agent["name"], e.code, msg or e.reason))
+    except (urllib.error.URLError, OSError) as e:
+        raise RuntimeError("agent %s unreachable: %s" % (agent["name"], getattr(e, "reason", e)))
+
+
 def remote_run(job, agent, endpoint, payload, max_seconds=3600):
     r = call(agent, "POST", "/api/" + endpoint, payload)
     rid = r["job"]

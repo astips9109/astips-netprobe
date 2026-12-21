@@ -1,7 +1,7 @@
 # Copyright (c) 2026 AST-IP Solutions Inc. All rights reserved.
 # Proprietary and confidential. Unauthorized copying, distribution or use is prohibited.
 """AST-IP NetProbe - network performance, service and path monitoring."""
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 COMPANY = "AST-IP Solutions Inc."
 PRODUCT = "AST-IP NetProbe"

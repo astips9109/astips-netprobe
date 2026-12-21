@@ -29,7 +29,7 @@ import time
 
 from flask import Flask, Response, jsonify, request, send_from_directory
 
-from netprobe import COPYRIGHT, DISCLAIMER, PRODUCT, __version__, agents, ai, infra, pcap, perf, services, simulate, trace
+from netprobe import COPYRIGHT, DISCLAIMER, PRODUCT, __version__, agents, ai, infra, pcap, perf, services, simulate, trace, update
 from netprobe.alerts import AlertEngine
 from netprobe.db import DB
 from netprobe.jobs import JobManager
@@ -41,6 +41,7 @@ db = jobs = alerts = None
 servers = {}  # port -> PerfServer
 SIM = {"sim": None, "cert_dir": os.path.join(BASE, "data")}  # service simulator
 running_monitors = {}  # monitor_id -> job
+UPD = {"u": None}  # software updater
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-:_]{1,253}$")
 URL_RE = re.compile(r"^(https?://)?[A-Za-z0-9.\-:_\[\]]+(/[^\s]*)?$")
@@ -261,6 +262,7 @@ def info_dict():
         "active_alerts": db.q("SELECT COUNT(*) n FROM alerts WHERE state='active'")[0]["n"],
         "ai_enabled": bool(db.setting("ai_enabled", False)),
         "ai_tests": bool(db.setting("ai_allow_tests", False)),
+        "update_available": _update_available(),
     })
 
 
@@ -532,7 +534,7 @@ def rules_delete(rid):
 
 
 SETTING_KEYS = {"webhook_url": str, "syslog_host": str, "syslog_port": int, "retention_days": float,
-                "ai_enabled": bool, "ai_allow_tests": bool, "ai_model": str}
+                "ai_enabled": bool, "ai_allow_tests": bool, "ai_model": str, "update_auto_check": bool}
 
 
 @app.get("/api/settings")
@@ -544,6 +546,7 @@ def settings_get():
         "environment" if os.environ.get("ANTHROPIC_API_KEY") else None)
     out["mcp_enabled"] = bool(db.setting("mcp_token_hash") or CFG["mcp_token"])
     out["ai_sdk"] = importlib.util.find_spec("anthropic") is not None
+    out["update_auto_check"] = db.setting("update_auto_check", True) is not False
     return jsonify(out)
 
 
@@ -713,6 +716,138 @@ def agents_check(aid):
         return jsonify({"ok": True, "info": info_})
     except RuntimeError as e:
         return jsonify({"ok": False, "error": str(e)})
+
+
+# ------------------------------------------------------------------ software update
+def _update_available():
+    u = UPD["u"]
+    last = u.last if u else None
+    return last["latest"] if last and last.get("available") else None
+
+
+def _upload_allowed():
+    """Installing an uploaded archive runs its code: only for an authenticated portal user, the central
+    portal (agent token), or someone on this probe itself."""
+    hdr = request.headers.get("Authorization", "")
+    agent_ok = bool(CFG["agent_token"]) and hdr.startswith("Bearer ") and hmac.compare_digest(
+        hdr[7:].strip(), CFG["agent_token"])
+    return bool(CFG["auth"] or agent_ok or request.remote_addr in ("127.0.0.1", "::1"))
+
+
+def _agent_status(ag):
+    s = agents.call(ag, "GET", "/api/update", timeout=10)
+    s["agent"] = ag["name"]
+    return s
+
+
+@app.get("/api/update")
+def update_status():
+    u = UPD["u"]
+    try:
+        ag = _agent_or_none()
+        if ag:
+            return jsonify(_agent_status(ag))
+    except (ValueError, RuntimeError) as e:
+        return bad(str(e), 502)
+    if request.args.get("refresh"):
+        u.check()
+    out = u.status()
+    out["auto_check"] = db.setting("update_auto_check", True) is not False
+    out["upload_allowed"] = _upload_allowed()
+    return jsonify(out)
+
+
+def _cached_release(u):
+    """Download the release the portal found once and keep it, to push to every agent."""
+    last = u.last or {}
+    if not last.get("latest") or last.get("error"):
+        raise RuntimeError("check for updates first")
+    path = os.path.join(u.backup_dir, "release-%s.tar.gz" % last["latest"])
+    if not os.path.exists(path):
+        for n in os.listdir(u.backup_dir) if os.path.isdir(u.backup_dir) else []:
+            if n.startswith("release-"):
+                os.unlink(os.path.join(u.backup_dir, n))
+        tmp = u.download(last, log=False)
+        os.replace(tmp, path)
+    return last["latest"], path
+
+
+@app.post("/api/update/start")
+def update_start():
+    p = request.get_json(force=True) or {}
+    u = UPD["u"]
+    try:
+        ag = _agent_or_none()
+        if ag:
+            # the portal downloads the release once and pushes it, so agents need no internet access
+            ver, path = _cached_release(u)
+            cur = _agent_status(ag).get("current")
+            if cur and not update.is_newer(ver, cur):
+                return bad("agent %s already runs v%s" % (ag["name"], cur))
+            return jsonify(agents.upload(ag, path, "netprobe-%s.tar.gz" % ver))
+        return jsonify(u.start(p.get("version")))
+    except (ValueError, RuntimeError, OSError) as e:
+        return bad(str(e))
+
+
+@app.post("/api/update/upload")
+def update_upload():
+    if not _upload_allowed():
+        return bad("offline upgrades are only accepted when the portal has a login (--auth) or from this "
+                   "probe itself", 403)
+    f = request.files.get("file")
+    if not f or not f.filename or not f.filename.endswith((".tar.gz", ".tgz", ".zip")):
+        return bad("choose a NetProbe release archive (.tar.gz or .zip)")
+    u = UPD["u"]
+    os.makedirs(u.backup_dir, mode=0o700, exist_ok=True)
+    path = os.path.join(u.backup_dir, "upload-%d%s" % (time.time() * 1000, ".zip" if f.filename.endswith(".zip")
+                                                       else ".tar.gz"))
+    try:
+        size = 0
+        with open(path, "wb") as out:
+            while True:
+                chunk = f.stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > update.MAX_ARCHIVE:
+                    raise ValueError("archive larger than %d MB" % (update.MAX_ARCHIVE // 2 ** 20))
+                out.write(chunk)
+        state = u.install_file(path)
+    except (ValueError, RuntimeError, OSError) as e:
+        if os.path.exists(path):
+            os.unlink(path)
+        return bad(str(e))
+    threading.Thread(target=_remove_when_done, args=(u, path), daemon=True).start()
+    return jsonify(state)
+
+
+def _remove_when_done(u, path):
+    while u.state["status"] == "running":
+        time.sleep(1)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+@app.post("/api/update/rollback")
+def update_rollback():
+    p = request.get_json(force=True) or {}
+    try:
+        return jsonify(UPD["u"].restore(str(p.get("name", ""))))
+    except (ValueError, RuntimeError) as e:
+        return bad(str(e))
+
+
+def update_loop():
+    time.sleep(60)
+    while True:
+        if db.setting("update_auto_check", True) is not False:
+            r = UPD["u"].check()
+            if r.get("available"):
+                print("update: %s v%s is available (running v%s)" % (PRODUCT, r["latest"], __version__))
+        time.sleep(24 * 3600)
 
 
 # ------------------------------------------------------------------ results / reports
@@ -901,6 +1036,8 @@ def main():
                     help="DHCP simulator settings, e.g. dhcp_pool=10.9.0.100-10.9.0.150, dhcp_router=10.9.0.1, "
                          "dhcp_option150=10.0.0.5, dhcp_option43=10.0.0.20 (WLC), dhcp_mode=local, "
                          "dhcp_interface=eth1")
+    ap.add_argument("--update-repo", default=update.DEFAULT_REPO, metavar="OWNER/REPO",
+                    help="GitHub repository to look for new versions in (default: %(default)s)")
     a = ap.parse_args()
     SIM["cert_dir"] = os.path.dirname(os.path.abspath(a.db))
     print("%s v%s\n%s Proprietary software - authorized use only." % (PRODUCT, __version__, COPYRIGHT))
@@ -960,6 +1097,13 @@ def main():
     TOOLBOX = ai.Toolbox({"db": db, "jobs": jobs, "launch": launch, "info": info_dict,
                           "simulator": lambda: SIM["sim"].status() if SIM["sim"] else {"running": False}})
     threading.Thread(target=scheduler_loop, daemon=True, name="scheduler").start()
+    try:
+        UPD["u"] = update.Updater(BASE, os.path.dirname(os.path.abspath(a.db)), repo=a.update_repo,
+                                  busy=lambda: ["%s %s" % (j["kind"], j["target"] or "") for j in jobs.active()],
+                                  restart=update.restart_process)
+    except ValueError as e:
+        sys.exit("--update-repo: %s" % e)
+    threading.Thread(target=update_loop, daemon=True, name="update-check").start()
     if a.listen:
         for port in perf.port_list(a.listen):
             servers[port] = perf.PerfServer(port).start()
