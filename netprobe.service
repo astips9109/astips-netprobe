@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=-/etc/default/netprobe
-ExecStart=/usr/bin/python3 /opt/netprobe/app.py $NETPROBE_ARGS
+ExecStart=/usr/local/bin/netprobe $NETPROBE_ARGS
 WorkingDirectory=/opt/netprobe
 Restart=on-failure
 # raw sockets for native ICMP / traceroute and DSCP marking

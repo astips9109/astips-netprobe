@@ -15,7 +15,7 @@ A web portal for network administrators, built for Kali Linux. It works like iPe
 - **Retention.** Results older than N days (default 90) are purged automatically.
 
 ### Tests
-- **Throughput testing.** Choose client or server role in the browser. TCP or UDP, upload or download, parallel streams, UDP target bandwidth, datagram size, socket buffers, custom ports.
+- **Bandwidth testing.** Choose client or server role in the browser. TCP or UDP; upload, download or **both directions at once**; up to 128 parallel streams spread over a **range of ports** (e.g. 5210-5217); UDP target bandwidth or **flood mode**, which sends as fast as the probe and NIC allow to saturate a link and measure what it really delivers; datagram size, socket buffers, DSCP marking. Per-stream and per-port results. Flood traffic is only ever sent to a NetProbe listener that answers a handshake first, so it cannot be aimed at an arbitrary host.
 - **DSCP / QoS tagging.** Mark any test's traffic with a DSCP value. A dedicated QoS test reports, for each class, whether the network **preserved, re-marked or bleached** your markings in each direction, plus per-class loss, RTT, jitter and a **voice MOS score**.
 - **Service tests:**
   - **HTTP / HTTPS:** timing waterfall (DNS, connect, TLS, server wait, download), status code, content match, and **certificate expiry** (also for self-signed or internal-CA certificates).
@@ -27,8 +27,14 @@ A web portal for network administrators, built for Kali Linux. It works like iPe
   - **Printing:** JetDirect/PJL status, IPP Get-Printer-Attributes (model and state), LPD queue state.
   - **Active Directory / domain controllers:** SRV discovery, DC port matrix (DNS, Kerberos, RPC, LDAP, SMB, kpasswd, LDAPS, GC, ADWS, WinRM), LDAP rootDSE (naming context and functional levels), CLDAP over UDP 389, LDAPS/GC TLS handshake, DC NTP, and **clock skew** (Kerberos fails above 5 minutes).
   - **TCP port checks:** lists and ranges.
+- **Service simulator.** Make a probe answer like the real services, so you can prove routing, ACLs, firewall rules, NAT and QoS end to end before the servers exist (or without touching production ones): DNS (A/SRV/NXDOMAIN, UDP and TCP), NTP (stratum 1), RADIUS/ISE (PAP, MAB, Status-Server, accounting, VLAN attributes, shared-secret check), printing (JetDirect/PJL, LPD, IPP), an Active Directory DC (SRV records, LDAP/CLDAP rootDSE, LDAPS/GC TLS, Kerberos/RPC/SMB/WinRM ports), HTTP/HTTPS and any extra TCP ports. It logs every request with the client address and the DSCP it arrived with. Start it from the portal (locally or on a remote agent) or with `--simulate`.
 - **Traceroute.** MTR-style multi-round tracing with ICMP, UDP or TCP SYN probes. Per-hop loss, best/avg/worst/stdev, reverse DNS, address classification and ECMP detection. Includes a **visual hop map**.
 - **Network map.** Merges every stored trace into one topology, so you can see shared routers and where paths diverge.
+- **PCAP analyzer.** Upload a capture (pcap, pcapng, gzip; Ethernet, VLAN/QinQ, Linux cooked, raw IP) or capture live on a probe with tcpdump. NetProbe breaks it down by application, conversation, host and DSCP, draws a **network map** of the hosts by hop distance (from IP TTLs, with routers inferred from shared MAC addresses), and lists **likely problems with evidence**: TCP retransmissions, unanswered or refused connections, zero windows, reduced MSS, DNS failures and latency, ICMP unreachables, duplicate IP addresses, unanswered ARP, cleartext protocols (Telnet, FTP, HTTP basic auth…), old TLS versions and voice/RTP not marked EF. Capture files are deleted after analysis; only the findings are kept.
+- **AI integration** (optional, off by default):
+  - **AI agent connection (MCP).** NetProbe is a Model Context Protocol server at `/mcp` (Streamable HTTP, bearer token). Claude Code, Claude Desktop or your own agent can list results, alerts, monitors and agents and, if you allow it, run tests, including from remote agents.
+  - **Built-in AI assistant (Claude).** "Ask AI about this result" on every result explains what it shows and what to check next. The **AI assistant** page answers questions in plain language using NetProbe's data and, if allowed, by running tests.
+  - Guard rails: AI-started bandwidth tests are capped at 30 s and 16 streams, captures at 60 s; **flood tests are always refused for AI**. Every AI tool call is shown in an activity log.
 - **Reports.** Pass/warn/fail statistics, throughput and latency trends, per-server averages and a drill-down into every stored result. Export as CSV, JSON, a branded HTML report (with active alerts and monitors), or print to PDF.
 
 It needs only Python 3 and Flask; every protocol is implemented with the standard library. The UI loads nothing from the internet, so it works on isolated networks.
@@ -38,18 +44,27 @@ It needs only Python 3 and Flask; every protocol is implemented with the standar
 | ![Dashboard](docs/dashboard.png) | ![Monitor](docs/monitor.png) |
 | **HTTP timing** | **Alert rules** |
 | ![HTTP](docs/http.png) | ![Rules](docs/alert-rules.png) |
+| **Bandwidth: UDP flood over 8 ports** | **Service simulator** |
+| ![Flood](docs/bandwidth-flood.png) | ![Simulator](docs/simulator.png) |
+| **PCAP analyzer** | **AI & integrations** |
+| ![PCAP](docs/pcap.png) | ![AI](docs/ai-integrations.png) |
 
 ## Install (Kali)
 
 ```bash
+git clone https://github.com/astips9109/astips-netprobe.git
+cd astips-netprobe
 sudo ./install.sh              # installs deps, /opt/netprobe and the `netprobe` command
 sudo ./install.sh --service    # ...and runs it as a systemd service (config: /etc/default/netprobe)
+sudo ./install.sh --with-ai    # ...and the Anthropic SDK for the built-in AI assistant (in /opt/netprobe/venv)
 ```
+
+Options can be combined: `sudo ./install.sh --service --with-ai`.
 
 Or run it from the source folder:
 
 ```bash
-sudo apt install python3-flask iperf3 traceroute
+sudo apt install python3-flask iperf3 traceroute tcpdump openssl
 sudo python3 app.py --listen 5210
 ```
 
@@ -60,12 +75,18 @@ Then browse to `http://<kali-ip>:8080`.
 | Flag | Meaning |
 |---|---|
 | `--port 8080` / `--host 0.0.0.0` | Portal address |
-| `--listen 5210` | Start the TCP+UDP test listener (server role) at startup |
+| `--listen 5210` | Start the TCP+UDP test listener (server role) at startup. Ranges work: `--listen 5210-5217` |
 | `--server-only --listen 5210` | Headless far-end endpoint: no portal, like `iperf3 -s` |
 | `--auth user:pass` | HTTP basic auth on the portal (or set `NETPROBE_AUTH`) |
 | `--agent-token TOKEN` | Let a central portal run tests on this probe (Bearer token, 16+ chars) |
 | `--cert cert.pem --key key.pem` | Serve the portal over HTTPS |
 | `--db path` | SQLite results database (default `data/netprobe.db`) |
+| `--simulate dns,ntp,radius,print,ad,http` | Start the service simulator (`all` for every service) |
+| `--sim-domain corp.example.com` | Domain the simulated DNS/DC serves |
+| `--sim-radius-secret S` | RADIUS shared secret for the simulator (better: set `NETPROBE_SIM_SECRET`) |
+| `--sim-radius-user user:pass` / `--sim-vlan 120` | Only accept this RADIUS user; VLAN returned on Access-Accept |
+| `--sim-tcp 22,3389,8000-8010` | Extra TCP ports the simulator accepts |
+| `--mcp-token T` | Enable the MCP endpoint with this token, 24+ chars (better: set `NETPROBE_MCP_TOKEN`, or generate one in the portal) |
 
 Run as root (or with `CAP_NET_RAW`) for native ICMP and parallel traceroute. Without root, ICMP and traceroute fall back to the system `ping` / `traceroute`.
 
@@ -75,10 +96,26 @@ Run as root (or with `CAP_NET_RAW`) for native ICMP and parallel traceroute. Wit
  [Kali A: portal, client] ---- network under test ---- [Kali B: netprobe --server-only --listen 5210]
 ```
 
-1. On the far end, run `sudo netprobe --server-only --listen 5210`. Alternatively, open its portal and go to **Throughput → Server → Start listener**.
-2. On the near end, go to **Throughput → Client**, enter the far end's IP, choose TCP/UDP and a DSCP value, and run.
+1. On the far end, run `sudo netprobe --server-only --listen 5210`. Alternatively, open its portal and go to **Bandwidth → Server → Start listener**.
+2. On the near end, go to **Bandwidth → Client**, enter the far end's IP, choose TCP/UDP and a DSCP value, and run.
 3. **QoS / DSCP** uses the same listener. Open TCP and UDP on the port in any firewall along the path.
 4. To test against an existing iperf3 server, choose the **iperf3** engine (default port 5201).
+5. To **flood** a link: start the far end with a port range (`--listen 5210-5217`), then on the client choose UDP, *Maximum (flood the link)*, ports `5210-5217` and e.g. 8 streams. The *received* rate is the capacity the path delivered; loss is expected once the link is saturated. Run floods in a maintenance window.
+6. To test **services without the real servers**, run the simulator on the far end (`sudo NETPROBE_SIM_SECRET=<secret> netprobe --server-only --simulate all --sim-domain corp.example.com`, or **Service simulator** in its portal), then point the **Service tests** at the far end's address. Only run the simulator on test networks: it answers every DNS name and accepts RADIUS logins.
+
+## AI agents and the AI assistant
+
+**Connect an AI agent (MCP).** In **Manage → AI & integrations**, press *Generate a new token* (shown once), then add the server to your agent. For Claude Code:
+
+```bash
+claude mcp add --transport http netprobe https://<probe>:8080/mcp --header "Authorization: Bearer <token>"
+```
+
+Tools: `get_probe_info`, `list_results`, `get_result`, `list_alerts`, `list_monitors`, `list_agents`, and `run_test` (only when *Allow AI to run tests* is on). Serve the portal over HTTPS (`--cert/--key`) when agents connect over the network.
+
+**Built-in assistant.** Install with `--with-ai`, then in **AI & integrations** tick *Enable AI analysis*, and paste a Claude API key from the Claude Console (or set `ANTHROPIC_API_KEY` in `/etc/default/netprobe`). The default model is `claude-opus-5-5`; if a request is declined by the model's safety checks, the API retries it on a fallback model automatically.
+
+**Privacy.** Nothing is sent to an AI service unless AI is enabled and someone asks a question or presses *Ask AI*. Then the result data involved (host names, IP addresses, test details) is sent to Anthropic's API with your key. RADIUS secrets, passwords and tokens are masked first. The API key is stored on the probe and is never returned by the portal's API.
 
 ## Distributed agents
 
@@ -112,8 +149,11 @@ TCP and UDP tests use a small header (`NPRB` magic). UDP probes carry a sequence
 - Use `--auth` and `--cert/--key` when the portal is reachable by others.
 - Use `--auth` and `--cert/--key` on agents too; the agent token gives full test control of that probe.
 - RADIUS secrets and passwords are never stored in results: they are redacted.
+- The MCP token is stored only as a hash. Revoke it in **AI & integrations** to cut off every connected agent.
+- The simulator's RADIUS secret is held in memory only.
+- Flood mode can congest production links: only run it in agreed maintenance windows.
 - Monitors must keep their parameters (including a RADIUS secret, if any) so they can run again. They live in the SQLite database, which is created with permissions 600. Use a dedicated test account and secret for RADIUS monitors.
 
 ## Legal
 
-AST-IP NetProbe is proprietary software and the exclusive property of AST-IP Solutions Inc. It is provided "as is", without warranty of any kind. See [LICENSE](LICENSE). Third-party components (Python, Flask, iperf3, traceroute) remain under their own licenses.
+AST-IP NetProbe is proprietary software and the exclusive property of AST-IP Solutions Inc. It is provided "as is", without warranty of any kind. See [LICENSE](LICENSE). Third-party components (Python, Flask, iperf3, traceroute, tcpdump, OpenSSL, the Anthropic SDK) remain under their own licenses.

@@ -14,10 +14,12 @@ import csv
 import datetime
 import hmac
 import html
+import importlib.util
 import io
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -27,14 +29,14 @@ import time
 
 from flask import Flask, Response, jsonify, request, send_from_directory
 
-from netprobe import COPYRIGHT, DISCLAIMER, PRODUCT, __version__, agents, perf, services, simulate, trace
+from netprobe import COPYRIGHT, DISCLAIMER, PRODUCT, __version__, agents, ai, pcap, perf, services, simulate, trace
 from netprobe.alerts import AlertEngine
 from netprobe.db import DB
 from netprobe.jobs import JobManager
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__, static_folder=os.path.join(BASE, "static"), static_url_path="/static")
-CFG = {"auth": None, "agent_token": None}
+CFG = {"auth": None, "agent_token": None, "mcp_token": None}
 db = jobs = alerts = None
 servers = {}  # port -> PerfServer
 SIM = {"sim": None, "cert_dir": os.path.join(BASE, "data")}  # service simulator
@@ -58,8 +60,8 @@ def clean_host(h):
 # ------------------------------------------------------------------ auth
 @app.before_request
 def auth():
-    if request.path.startswith("/static/"):
-        return None
+    if request.path.startswith("/static/") or request.path == "/mcp":
+        return None  # /mcp checks its own bearer token
     hdr = request.headers.get("Authorization", "")
     if CFG["agent_token"] and hdr.startswith("Bearer ") and request.path.startswith("/api/"):
         if hmac.compare_digest(hdr[7:].strip(), CFG["agent_token"]):
@@ -98,6 +100,13 @@ def prepare(endpoint, p):
     if endpoint == "trace":
         p["host"] = clean_host(p.get("host"))
         return "trace", p.get("mode", "icmp"), p["host"], trace.run_trace
+    if endpoint == "capture":
+        if not pcap.IFACE_RE.match(str(p.get("interface") or "any")):
+            raise ValueError("invalid interface name")
+        if not pcap.BPF_RE.match(str(p.get("bpf") or "")):
+            raise ValueError("invalid characters in capture filter")
+        p["workdir"] = SIM["cert_dir"]
+        return "pcap", "capture", "%s %ss" % (p.get("interface") or "any", p.get("seconds", 30)), pcap.capture
     if endpoint.startswith("service/"):
         name = endpoint.split("/", 1)[1]
         fn = services.SERVICE_TESTS.get(name)
@@ -114,7 +123,8 @@ def prepare(endpoint, p):
 
 
 def launch(endpoint, payload, agent_id=None, monitor_id=None):
-    payload = dict(payload or {})
+    # empty form fields (hidden or left blank) mean "use the default"
+    payload = {k: v for k, v in (payload or {}).items() if v is not None and v != ""}
     payload.pop("agent", None)
     kind, subtype, target, fn = prepare(endpoint, payload)
     if agent_id:
@@ -151,6 +161,11 @@ def api_qos():
 @app.post("/api/trace")
 def api_trace():
     return start_from_request("trace")
+
+
+@app.post("/api/capture")
+def api_capture():
+    return start_from_request("capture")
 
 
 @app.post("/api/service/<name>")
@@ -225,7 +240,11 @@ def interfaces():
 
 @app.get("/api/info")
 def info():
-    return jsonify({
+    return jsonify(info_dict())
+
+
+def info_dict():
+    return ({
         "product": PRODUCT, "version": __version__, "copyright": COPYRIGHT, "disclaimer": DISCLAIMER,
         "hostname": socket.gethostname(), "root": os.geteuid() == 0, "time": time.time(),
         "interfaces": interfaces(), "dns": services.system_dns(),
@@ -235,6 +254,8 @@ def info():
         "dscp_classes": perf.DSCP_CLASSES, "default_port": perf.DEFAULT_PORT,
         "agent_mode": bool(CFG["agent_token"]),
         "active_alerts": db.q("SELECT COUNT(*) n FROM alerts WHERE state='active'")[0]["n"],
+        "ai_enabled": bool(db.setting("ai_enabled", False)),
+        "ai_tests": bool(db.setting("ai_allow_tests", False)),
     })
 
 
@@ -277,6 +298,42 @@ def server_status():
         st["sessions"] = [{k: v for k, v in x.items() if k != "_st"} for x in st["sessions"]]
         out.append(st)
     return jsonify(out)
+
+
+# ------------------------------------------------------------------ PCAP analyzer
+MAX_PCAP = 512 * 1024 * 1024
+
+
+@app.post("/api/pcap")
+def pcap_upload():
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return bad("choose a .pcap / .pcapng file")
+    name = os.path.basename(f.filename)[:120]
+    os.makedirs(SIM["cert_dir"], exist_ok=True)
+    path = os.path.join(SIM["cert_dir"], "upload-%d-%d.pcap" % (os.getpid(), int(time.time() * 1000)))
+    old = os.umask(0o077)
+    try:
+        size = 0
+        with open(path, "wb") as out:
+            while True:
+                chunk = f.stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_PCAP:
+                    raise ValueError("capture larger than %d MB" % (MAX_PCAP // 1024 // 1024))
+                out.write(chunk)
+    except (ValueError, OSError) as e:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return bad(str(e))
+    finally:
+        os.umask(old)
+    job = jobs.submit("pcap", "file", name, pcap.analyze_file, {"path": path, "name": name})
+    return jsonify({"job": job.id})
 
 
 # ------------------------------------------------------------------ service simulator
@@ -469,20 +526,38 @@ def rules_delete(rid):
     return jsonify({"ok": True})
 
 
-SETTING_KEYS = {"webhook_url": str, "syslog_host": str, "syslog_port": int, "retention_days": float}
+SETTING_KEYS = {"webhook_url": str, "syslog_host": str, "syslog_port": int, "retention_days": float,
+                "ai_enabled": bool, "ai_allow_tests": bool, "ai_model": str}
 
 
 @app.get("/api/settings")
 def settings_get():
-    return jsonify({k: db.setting(k) for k in SETTING_KEYS})
+    out = {k: db.setting(k) for k in SETTING_KEYS}
+    out["ai_model"] = out["ai_model"] or ai.DEFAULT_MODEL
+    out["ai_key_set"] = bool(db.setting("anthropic_api_key") or os.environ.get("ANTHROPIC_API_KEY"))
+    out["ai_key_source"] = "settings" if db.setting("anthropic_api_key") else (
+        "environment" if os.environ.get("ANTHROPIC_API_KEY") else None)
+    out["mcp_enabled"] = bool(db.setting("mcp_token_hash") or CFG["mcp_token"])
+    out["ai_sdk"] = importlib.util.find_spec("anthropic") is not None
+    return jsonify(out)
 
 
 @app.post("/api/settings")
 def settings_set():
     p = request.get_json(force=True) or {}
+    if "anthropic_api_key" in p:
+        key = str(p["anthropic_api_key"] or "").strip()
+        if len(key) > 300 or any(c.isspace() for c in key):
+            return bad("that does not look like an API key")
+        db.set_setting("anthropic_api_key", key or None)
     for k, typ in SETTING_KEYS.items():
         if k in p:
             v = p[k]
+            if typ is bool:
+                db.set_setting(k, bool(v) and v not in ("false", "0"))
+                continue
+            if k == "ai_model" and v and not re.match(r"^[a-z0-9.\-]{3,64}$", str(v)):
+                return bad("invalid model id")
             if v in ("", None):
                 db.set_setting(k, None)
                 continue
@@ -501,6 +576,92 @@ def settings_set():
 def settings_test():
     alerts.notifier.test()
     return jsonify({"ok": True})
+
+
+# ------------------------------------------------------------------ AI integration
+TOOLBOX = None
+
+
+def _ai_ready():
+    if not db.setting("ai_enabled", False):
+        raise PermissionError("AI analysis is turned off (Settings > AI)")
+    return db.setting("anthropic_api_key") or None, db.setting("ai_model") or ai.DEFAULT_MODEL
+
+
+@app.post("/api/ai/analyze")
+def ai_analyze():
+    p = request.get_json(force=True) or {}
+    try:
+        key, model = _ai_ready()
+        r = db.get(int(p.get("result_id", 0)))
+        if not r:
+            return bad("no such result", 404)
+        return jsonify(ai.analyze_result(key, model, r, str(p.get("question") or "")[:2000]))
+    except PermissionError as e:
+        return bad(str(e), 403)
+    except (RuntimeError, ValueError) as e:
+        return bad(str(e), 502)
+
+
+@app.post("/api/ai/chat")
+def ai_chat():
+    p = request.get_json(force=True) or {}
+    try:
+        key, model = _ai_ready()
+    except PermissionError as e:
+        return bad(str(e), 403)
+    hist = p.get("messages") or []
+    if not hist or not isinstance(hist, list):
+        return bad("empty conversation")
+    st = ai.start_chat(key, model, hist[-30:], TOOLBOX)
+    return jsonify({"id": st["id"]})
+
+
+@app.get("/api/ai/chat/<cid>")
+def ai_chat_status(cid):
+    st = ai.CHATS.get(cid)
+    return jsonify(st) if st else bad("no such conversation", 404)
+
+
+@app.get("/api/ai/log")
+def ai_log():
+    return jsonify(TOOLBOX.log[::-1][:100])
+
+
+@app.post("/api/mcp/token")
+def mcp_token_new():
+    tok = "npmcp_" + secrets.token_urlsafe(32)
+    db.set_setting("mcp_token_hash", ai.token_hash(tok))
+    return jsonify({"token": tok, "url": request.host_url.rstrip("/") + "/mcp"})
+
+
+@app.delete("/api/mcp/token")
+def mcp_token_revoke():
+    db.set_setting("mcp_token_hash", None)
+    return jsonify({"ok": True})
+
+
+@app.route("/mcp", methods=["GET", "POST", "DELETE"])
+def mcp_endpoint():
+    origin = request.headers.get("Origin")
+    if origin and origin.rstrip("/") != request.host_url.rstrip("/"):
+        return bad("cross-origin MCP requests are not allowed", 403)
+    if not ai.mcp_auth_ok(request.headers.get("Authorization", ""), db.setting("mcp_token_hash"),
+                          CFG["mcp_token"]):
+        return Response(json.dumps({"error": "MCP access needs a valid bearer token"}), 401,
+                        {"WWW-Authenticate": 'Bearer realm="AST-IP NetProbe MCP"',
+                         "Content-Type": "application/json"})
+    if request.method != "POST":
+        return Response("", 405, {"Allow": "POST"})
+    try:
+        body = json.loads(request.get_data() or b"null")
+    except ValueError:
+        return jsonify({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}), 400
+    msgs = body if isinstance(body, list) else [body]
+    out = [r for r in (ai.mcp_handle(m, TOOLBOX, PRODUCT, __version__) for m in msgs) if r is not None]
+    if not out:
+        return Response("", 202)
+    return jsonify(out if isinstance(body, list) else out[0])
 
 
 # ------------------------------------------------------------------ agents
@@ -703,7 +864,7 @@ def report_html():
 
 # ------------------------------------------------------------------ main
 def main():
-    global db, jobs, alerts
+    global db, jobs, alerts, TOOLBOX
     ap = argparse.ArgumentParser(description="%s - %s" % (PRODUCT, COPYRIGHT))
     ap.add_argument("--host", default=os.environ.get("NETPROBE_HOST", "0.0.0.0"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("NETPROBE_PORT", 8080)))
@@ -718,6 +879,8 @@ def main():
                     help="start the TCP+UDP test listener at startup: 5210, or a range such as 5210-5217")
     ap.add_argument("--server-only", action="store_true",
                     help="run only the test listener (no web portal), like 'iperf3 -s'")
+    ap.add_argument("--mcp-token", default=os.environ.get("NETPROBE_MCP_TOKEN"),
+                    help="bearer token for AI agents on /mcp (or generate one in Settings > AI)")
     ap.add_argument("--simulate", metavar="LIST",
                     help="answer as these services at startup: dns,ntp,radius,print,ad,http or all")
     ap.add_argument("--sim-domain", default="netprobe.test", help="domain the simulated DC/DNS serves")
@@ -763,9 +926,14 @@ def main():
     if a.agent_token and len(a.agent_token) < 16:
         sys.exit("--agent-token must be at least 16 characters")
     CFG["auth"], CFG["agent_token"] = a.auth, a.agent_token
+    if a.mcp_token and len(a.mcp_token) < 24:
+        sys.exit("--mcp-token must be at least 24 characters")
+    CFG["mcp_token"] = a.mcp_token
     db = DB(a.db)
     alerts = AlertEngine(db)
     jobs = JobManager(db, on_done=on_result)
+    TOOLBOX = ai.Toolbox({"db": db, "jobs": jobs, "launch": launch, "info": info_dict,
+                          "simulator": lambda: SIM["sim"].status() if SIM["sim"] else {"running": False}})
     threading.Thread(target=scheduler_loop, daemon=True, name="scheduler").start()
     if a.listen:
         for port in perf.port_list(a.listen):

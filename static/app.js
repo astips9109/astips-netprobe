@@ -128,7 +128,13 @@ async function runJob(path, payload, out, render) {
     <div class="progress"><div style="width:0"></div></div><div data-live></div>
     <div class="log mono" data-log></div></div>`;
   let job;
-  try { job = await api(path, { method: 'POST', body: payload }); }
+  try {
+    if (payload instanceof FormData) {
+      const r = await fetch(path, { method: 'POST', body: payload });
+      job = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(job.error || r.statusText);
+    } else job = await api(path, { method: 'POST', body: payload });
+  }
   catch (e) { out.innerHTML = `<div class="card">${chip('fail')} ${esc(e.message)}</div>`; return; }
   $('[data-cancel]', out).onclick = () => api(`/api/jobs/${job.job}/cancel`, { method: 'POST' });
   for (;;) {
@@ -145,8 +151,10 @@ async function runJob(path, payload, out, render) {
     out.innerHTML = `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
       <div>${chip(j.status)} <b>${esc(j.kind)} / ${esc(j.subtype)}</b> <span class="muted">→ ${esc(j.target)} · ${(j.finished - j.started).toFixed(1)}s · result #${j.result_id}</span></div></div>
       ${j.error ? `<div class="hint">${esc(j.error)}</div>` : ''}<div data-res></div>
+      ${j.result_id ? aiBox(j.result_id) : ''}
       <details><summary>Log</summary><div class="log mono">${esc(j.log.join('\n'))}</div></details></div>`;
     if (!j.error) renderResult(j.kind, j.subtype, j.summary, j.data, $('[data-res]', out));
+    bindAiBox(out);
     refreshSide();
     return j;
   }
@@ -347,7 +355,7 @@ function topologyMap(el, traces) {
 // ------------------------------------------------------------------ result renderers
 function renderResult(kind, sub, s, d, el) {
   s = s || {}; d = d || {};
-  const R = { perf: renderPerf, qos: renderQos, trace: renderTrace }[kind] || (kind === 'service' ? SERVICE_RENDER[sub] : null);
+  const R = { perf: renderPerf, qos: renderQos, trace: renderTrace, pcap: renderPcap }[kind] || (kind === 'service' ? SERVICE_RENDER[sub] : null);
   if (!R) { el.innerHTML = kv(s); return; }
   R(el, { summary: s, data: d, status: 'done' }, false);
 }
@@ -538,7 +546,7 @@ VIEWS.dashboard = async el => {
     <div class="grid2"><div class="card"><h3 style="margin-top:0">This probe</h3>${kv({ Hostname: info.hostname, Version: info.version, 'Running as root': info.root ? 'yes (raw sockets available)' : 'no – ICMP/trace use system tools', 'Agent mode': info.agent_mode ? 'enabled (central portal may run tests here)' : 'off', 'System DNS': info.dns,
       Tools: Object.entries(info.tools).map(([k, v]) => `${k} ${v ? '✓' : '✕'}`).join('  ') })}
       <h3>Interfaces</h3><table>${info.interfaces.map(i => `<tr><td>${esc(i.name)}</td><td class="mono">${i.addrs.map(esc).join('<br>') || '<span class="muted">no IPv4</span>'}</td><td class="muted">${esc(i.state || '')} ${i.mtu ? 'mtu ' + i.mtu : ''}</td></tr>`).join('')}</table>
-      <h3>Test listeners (server role)</h3>${info.servers.length ? info.servers.map(s => `<div>${chip(s.running ? 'pass' : 'fail').replace(/PASS|FAIL/, s.running ? 'LISTENING' : 'STOPPED')} ${esc(s.bind)}:${s.port} ${esc(s.proto)}</div>`).join('') : '<div class="muted">None. Start one under Throughput → Server.</div>'}</div>
+      <h3>Test listeners (server role)</h3>${info.servers.length ? info.servers.map(s => `<div>${chip(s.running ? 'pass' : 'fail').replace(/PASS|FAIL/, s.running ? 'LISTENING' : 'STOPPED')} ${esc(s.bind)}:${s.port} ${esc(s.proto)}</div>`).join('') : '<div class="muted">None. Start one under Bandwidth → Server.</div>'}</div>
     <div class="card"><h3 style="margin-top:0">Recent results</h3>${resultsTable(res.slice(0, 15))}</div></div>`;
   bindResultsTable($('#dashBody'));
   bindMonitorCards($('#dashBody'));
@@ -551,6 +559,7 @@ function keyMetric(r) {
   switch (r.kind === 'service' ? r.subtype : r.kind) {
     case 'perf': return `${fmtMbps(s.mbps)}${s.protocol === 'UDP' ? ` · loss ${fmt(s.loss_pct)}% · jitter ${fmt(s.jitter_ms, 3)} ms` : ` · ${fmt(s.retransmits)} retr`}`;
     case 'qos': return `${s.preserved}/${s.classes} classes preserved${s.remarked ? ' · re-marked ' + s.remarked_classes.join(', ') : ''}${s.min_mos != null ? ' · MOS ' + s.min_mos : ''}`;
+    case 'pcap': return `${fmt(s.packets)} pkts · ${s.hosts} hosts · ${s.problems_critical} critical, ${s.problems_warning} warnings`;
     case 'trace': return `${s.hops} hops · ${s.reached ? fmt(s.dest_avg_ms, 3) + ' ms' : 'not reached'}`;
     case 'dns': return `${s.queries - s.failed}/${s.queries} ok · ${fmt(s.avg_ms, 3)} ms`;
     case 'ntp': return `${s.reachable}/${s.servers} reachable · max offset ${fmt(s.max_abs_offset_ms, 3)} ms`;
@@ -575,10 +584,11 @@ function bindResultsTable(el, onDelete) {
   $$('[data-rid]', el).forEach(tr => tr.addEventListener('click', async e => {
     if (e.target.closest('[data-del]')) return;
     const r = await api('/api/results/' + tr.dataset.rid);
-    $('#modalBody').innerHTML = `<h2 style="margin-top:0">${esc(r.kind)} / ${esc(r.subtype)} ${chip(r.status)}</h2><p class="muted">${esc(r.target)} · ${r.agent ? 'from agent ' + esc(r.agent) + ' · ' : ''}${fmtTime(r.ts)} · ${fmt(r.duration, 1)} s · #${r.id}</p><div data-res></div>
+    $('#modalBody').innerHTML = `<h2 style="margin-top:0">${esc(r.kind)} / ${esc(r.subtype)} ${chip(r.status)}</h2><p class="muted">${esc(r.target)} · ${r.agent ? 'from agent ' + esc(r.agent) + ' · ' : ''}${fmtTime(r.ts)} · ${fmt(r.duration, 1)} s · #${r.id}</p><div data-res></div>${aiBox(r.id)}
       <details><summary>Parameters &amp; raw data</summary><pre class="log">${esc(JSON.stringify({ params: r.data.params, summary: r.summary }, null, 1))}</pre><div class="log mono">${esc((r.data.log || []).join('\n'))}</div></details>`;
     $('#modal').hidden = false;
     renderResult(r.kind, r.subtype, r.summary, r.data, $('[data-res]', $('#modalBody')));
+    bindAiBox($('#modalBody'));
   }));
   $$('[data-del]', el).forEach(b => b.addEventListener('click', async () => {
     await api('/api/results/' + b.dataset.del, { method: 'DELETE' });
@@ -783,11 +793,209 @@ VIEWS.simulator = el => {
   poll();
 };
 
+// ---- PCAP analyzer
+const SEV = { critical: ['var(--critical)', '✕', 'CRITICAL'], serious: ['var(--serious)', '!', 'SERIOUS'], warning: ['var(--warning)', '!', 'WARNING'], info: ['var(--text-2)', 'i', 'INFO'] };
+const sevChip = v => `<span class="chip" style="border-color:${SEV[v][0]};color:${SEV[v][0]}">${SEV[v][1]} ${SEV[v][2]}</span>`;
+const fmtBytes = b => b == null ? '–' : b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(2) + ' MB' : b >= 1e3 ? (b / 1e3).toFixed(1) + ' kB' : b + ' B';
+VIEWS.pcap = el => {
+  el.innerHTML = `<h1>PCAP analyzer</h1><p class="sub">Upload a capture (pcap, pcapng or gzip) or capture live on a probe. NetProbe breaks the traffic down, maps the hosts by hop distance and lists likely problems with evidence. Capture files are deleted after analysis; only the findings are kept.</p>
+    <div class="seg" id="pcSeg"><button data-m="upload" class="active">Upload a capture</button><button data-m="capture">Capture live</button></div>
+    <div class="card" data-form style="max-width:760px"></div><div data-out></div>`;
+  const out = $('[data-out]', el);
+  const setMode = m => {
+    $$('#pcSeg button', el).forEach(b => b.classList.toggle('active', b.dataset.m === m));
+    const F = $('[data-form]', el);
+    if (m === 'upload') {
+      F.innerHTML = `<form class="form"><div class="field"><label>Capture file</label><input type="file" name="file" accept=".pcap,.pcapng,.cap,.gz,.pcap.gz,.pcapng.gz" required>
+        <div class="help">Up to 512 MB. Wireshark, tcpdump, switch/firewall captures (Ethernet, VLAN, Linux cooked or raw IP).</div></div>
+        <div class="actions"><button class="btn primary" type="submit">▶ Analyse</button></div></form>`;
+      $('form', F).onsubmit = e => { e.preventDefault(); const fd = new FormData(); fd.append('file', $('[name=file]', F).files[0]); runJob('/api/pcap', fd, out); };
+    } else {
+      testForm(F, 'capture', [
+        [{ name: 'interface', label: 'Interface', value: 'any', help: 'e.g. eth0, ens192, any' }, { name: 'seconds', label: 'Duration (s, max 600)', type: 'number', value: 30 }],
+        { name: 'bpf', label: 'Capture filter (tcpdump syntax, optional)', value: `not port ${location.port || 80}`, help: 'e.g. host 10.0.0.5 and not port 22. The default leaves out this portal\'s own traffic.' },
+        { name: 'max_packets', label: 'Stop after packets', type: 'number', value: 200000 },
+      ], out, null, v => v, 'Capture and analyse');
+    }
+  };
+  $$('#pcSeg button', el).forEach(b => b.onclick = () => setMode(b.dataset.m));
+  setMode('upload');
+};
+function renderPcap(el, j, live) {
+  if (live) { el.innerHTML = `<div class="muted">${fmt(j.progress.packets || 0)} packets read…</div>`; return; }
+  const s = j.summary || {}, d = j.data || {}, o = d.overview || {};
+  const P = d.problems || [];
+  el.innerHTML = `<div class="tiles">${tile('Packets', fmt(s.packets))}${tile('Data', fmtBytes(s.bytes))}${tile('Duration', fmt(s.duration_s, 1), 's')}${tile('Average rate', fmt(s.avg_mbps, 3), 'Mbit/s')}${tile('Hosts', s.hosts)}${tile('Conversations', s.conversations)}${tile('TCP retransmissions', fmt(s.tcp_retrans_pct, 2), '%')}${tile('DNS errors', s.dns_fail)}</div>
+    <div class="muted" style="margin-bottom:10px">${esc(s.file || '')} · ${esc(s.link || '')}${o.start ? ' · ' + fmtTime(o.start) + ' → ' + new Date(o.end * 1000).toLocaleTimeString() : ''} · broadcast ${fmt(o.broadcast_pkts)} · multicast ${fmt(o.multicast_pkts)} · fragments ${fmt(o.fragments)}</div>
+    <h3>Findings (${P.length})</h3>${P.length ? P.map(p => `<details class="finding" ${p.severity === 'critical' || p.severity === 'serious' ? 'open' : ''}><summary>${sevChip(p.severity)} <b>${esc(p.title)}</b> <span class="muted">${esc(p.detail)}</span></summary>
+      <div class="finding-body"><div><b>What to do:</b> ${esc(p.advice)}</div>${p.evidence.length ? `<div class="log mono">${p.evidence.map(esc).join('\n')}</div>` : ''}${p.hosts.length ? `<div class="muted">Hosts: ${p.hosts.map(esc).join(', ')}</div>` : ''}</div></details>`).join('') : '<div class="card empty">✓ No problems detected in this capture.</div>'}
+    <h3>Network map</h3><div data-map></div>
+    <div class="grid2"><div><h3>Applications (by bytes)</h3><div data-apps></div></div><div><h3>DSCP / QoS markings</h3><div data-dscp></div></div></div>
+    <h3>Traffic over time</h3><div data-tl></div>
+    <div class="grid2"><div><h3>Top talkers</h3><div class="tablewrap"><table><tr><th>Host</th><th>Type</th><th class="num">Hops</th><th class="num">Sent</th><th class="num">Received</th><th>Apps</th><th class="num">Issues</th></tr>
+      ${(d.talkers || []).slice(0, 20).map(h => `<tr><td class="mono">${esc(h.ip)}</td><td>${esc(h.class)}</td><td class="num">${h.hops ?? '–'}</td><td class="num">${fmtBytes(h.sent)}</td><td class="num">${fmtBytes(h.rcvd)}</td><td>${esc(h.top_apps.join(', '))}</td><td class="num">${h.issues ? '! ' + h.issues : ''}</td></tr>`).join('')}</table></div></div>
+    <div><h3>DNS</h3>${kv({ Queries: d.dns?.queries, Responses: d.dns?.responses, Unanswered: d.dns?.unanswered, 'Answer codes': Object.entries(d.dns?.rcodes || {}).map(([k, v]) => k + ' ' + v).join(', '), 'Latency avg / p95 / max (ms)': d.dns?.latency_ms?.avg != null ? `${fmt(d.dns.latency_ms.avg)} / ${fmt(d.dns.latency_ms.p95)} / ${fmt(d.dns.latency_ms.max)}` : '', 'Top names': (d.dns?.top_names || []).slice(0, 6).map(x => x[0]).join(', ') })}
+      <h3>TLS and web</h3>${kv({ 'TLS versions': Object.entries(d.tls?.versions || {}).map(([k, v]) => k + ' ×' + v).join(', '), 'Server names (SNI)': (d.tls?.sni || []).slice(0, 8).map(x => x[0]).join(', '), 'HTTP hosts': (d.http_hosts || []).slice(0, 8).map(x => x[0]).join(', '), ICMP: Object.entries(d.icmp || {}).map(([k, v]) => k + ' ×' + v).join(', ') })}</div></div>
+    <h3>Conversations</h3><div class="tablewrap" style="max-height:420px"><table><tr><th>A</th><th>B</th><th>App</th><th class="num">Packets</th><th class="num">Bytes</th><th class="num">Mbit/s</th><th>DSCP</th><th class="num">Retrans</th><th class="num">RST</th><th class="num">Zero win</th></tr>
+      ${(d.conversations || []).map(c => `<tr><td class="mono">${esc(c.a)}${c.a_port ? ':' + c.a_port : ''}</td><td class="mono">${esc(c.b)}${c.b_port ? ':' + c.b_port : ''}</td><td>${esc(c.app)}</td><td class="num">${fmt(c.packets)}</td><td class="num">${fmtBytes(c.bytes)}</td><td class="num">${fmt(c.mbps, 3)}</td><td class="mono">${esc(DSCP_NAME[String(c.dscp)] || c.dscp)}</td><td class="num">${c.retrans || ''}</td><td class="num">${c.rst || ''}</td><td class="num">${c.zero_win || ''}</td></tr>`).join('')}</table></div>`;
+  pcapMap($('[data-map]', el), d.map || { nodes: [], edges: [] });
+  const apps = (d.apps || []).slice(0, 12);
+  barChart($('[data-apps]', el), apps.map(a => ({ label: a.name, value: a.bytes / 1e6, tip: `<b>${esc(a.name)}</b><br>${fmtBytes(a.bytes)} · ${fmt(a.packets)} packets` })), { unit: 'MB', labelW: 120 });
+  barChart($('[data-dscp]', el), (d.dscp || []).map(x => ({ label: (DSCP_NAME[String(x.dscp)] || 'DSCP ' + x.dscp), value: x.packets, color: 'var(--s3)', tip: `<b>DSCP ${x.dscp}</b> ${esc(DSCP_NAME[String(x.dscp)] || '')}<br>${fmt(x.packets)} packets · ${fmtBytes(x.bytes)}` })), { unit: 'pkts', labelW: 120 });
+  lineChart($('[data-tl]', el), [{ name: 'Mbit/s', color: 'var(--s1)', points: (d.timeline || []).map(p => ({ x: p.t, y: p.mbps })) }], { unit: 'Mbit/s', xFmt: n => n.toFixed(0) + 's', xTip: n => `t = ${n.toFixed(0)} s`, height: 180 });
+}
+function pcapMap(el, m) {
+  if (!m.nodes.length) { el.innerHTML = '<div class="card empty">No IP hosts to map.</div>'; return; }
+  const hopVals = [...new Set(m.nodes.filter(n => n.type === 'host' && n.hops > 0).map(n => n.hops))].sort((a, b) => a - b);
+  const colOf = n => n.type === 'router' ? 1 : n.hops === 0 ? 0 : n.hops == null ? hopVals.length + 2 : 2 + hopVals.indexOf(n.hops);
+  const cols = {};
+  m.nodes.forEach(n => { n.col = colOf(n); (cols[n.col] = cols[n.col] || []).push(n); });
+  const colW = 170, rowH = 64, maxRows = Math.max(...Object.values(cols).map(c => c.length));
+  const H = Math.max(220, maxRows * rowH + 70), maxCol = Math.max(...Object.keys(cols).map(Number));
+  const W = (maxCol + 1) * colW + 100;
+  const pos = {};
+  for (const [c, list] of Object.entries(cols)) {
+    list.sort((a, b) => b.bytes - a.bytes);
+    const off = (H - 30 - list.length * rowH) / 2 + rowH / 2 + 30;
+    list.forEach((n, i) => { n.x = 70 + Number(c) * colW; n.y = off + i * rowH; pos[n.id] = n; });
+  }
+  const colTitle = c => c === 0 ? 'local segment' : c === 1 ? 'gateway' : c === hopVals.length + 2 ? 'hops unknown' : `${hopVals[c - 2]} hop${hopVals[c - 2] === 1 ? '' : 's'} away`;
+  const heads = Object.keys(cols).map(c => `<text class="dim" x="${70 + c * colW}" y="16" text-anchor="middle">${esc(colTitle(Number(c)))}</text>`).join('');
+  const maxB = Math.max(1, ...m.edges.map(e => e.bytes));
+  const es = m.edges.map((e, i) => {
+    const a = pos[e.a], b = pos[e.b];
+    if (!a || !b) return '';
+    const mx = (a.x + b.x) / 2, w = 1.5 + 5 * Math.sqrt(e.bytes / maxB);
+    return `<g data-e="${i}"><path d="M${a.x} ${a.y} C${mx} ${a.y} ${mx} ${b.y} ${b.x} ${b.y}" fill="none" stroke="transparent" stroke-width="12"/><path d="M${a.x} ${a.y} C${mx} ${a.y} ${mx} ${b.y} ${b.x} ${b.y}" fill="none" stroke="${e.issues ? 'var(--serious)' : 'var(--text-2)'}" stroke-opacity=".75" stroke-width="${w.toFixed(1)}" ${e.issues ? 'stroke-dasharray="6 3"' : ''}/></g>`;
+  }).join('');
+  const fillOf = n => n.type === 'router' ? 'var(--s3)' : n.class === 'public' ? 'var(--s2)' : 'var(--s1)';
+  const ns = m.nodes.map((n, i) => `<g data-n="${i}">${n.issues && n.issues.length ? `<circle cx="${n.x}" cy="${n.y}" r="17" fill="none" stroke="var(--serious)" stroke-width="2"/><text x="${n.x + 15}" y="${n.y - 10}" fill="var(--serious)" font-weight="700">!</text>` : ''}
+    ${n.type === 'router' ? `<rect x="${n.x - 12}" y="${n.y - 12}" width="24" height="24" rx="5" fill="${fillOf(n)}" stroke="var(--page)" stroke-width="2"/>` : `<circle cx="${n.x}" cy="${n.y}" r="12" fill="${fillOf(n)}" stroke="var(--page)" stroke-width="2"/>`}
+    <text x="${n.x}" y="${n.y + 28}" text-anchor="middle">${esc(n.type === 'router' ? (n.ip || 'router') : n.id)}</text>
+    <text class="dim" x="${n.x}" y="${n.y + 41}" text-anchor="middle">${esc(n.type === 'router' ? n.mac : (n.apps || []).slice(0, 2).join(', '))}</text></g>`).join('');
+  el.innerHTML = `<div class="legend"><span><i style="background:var(--s1)"></i>private host</span><span><i style="background:var(--s2)"></i>public host</span><span><i style="background:var(--s3);border-radius:3px"></i>router (inferred from MAC)</span><span><i style="border:2px solid var(--serious)"></i>! host with findings</span><span>line width = traffic · dashed = retransmissions/resets</span></div>
+    <div class="map" style="max-height:640px"><svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${heads}${es}${ns}</svg></div>
+    <div class="help">Hop distance is estimated from each sender's IP TTL (initial 64/128/255 minus the TTL seen at the capture point).</div>`;
+  $$('[data-n]', el).forEach(g => {
+    const n = m.nodes[g.dataset.n];
+    g.addEventListener('mousemove', e => showTip(e, n.type === 'router'
+      ? `<b>Router / gateway</b><br>MAC ${esc(n.mac)}${n.ip ? '<br>IP ' + esc(n.ip) : ''}<br>fronts ${n.fronts} remote address(es)`
+      : `<b>${esc(n.id)}</b> <span class="muted">${esc(n.class)}</span><br>${n.hops == null ? 'hop distance unknown (only received traffic)' : n.hops + ' hop(s) from the capture point'}<br>${fmtBytes(n.bytes)} · ${esc((n.apps || []).join(', '))}${n.macs && n.macs.length ? '<br>MAC ' + esc(n.macs.join(', ')) : ''}${n.issues.length ? '<br><b>! ' + n.issues.map(esc).join('<br>! ') + '</b>' : ''}`));
+    g.addEventListener('mouseleave', hideTip);
+  });
+  $$('[data-e]', el).forEach(g => {
+    const e = m.edges[g.dataset.e];
+    g.addEventListener('mousemove', ev => showTip(ev, `<b>${esc(e.a.replace('router:', 'router '))} ↔ ${esc(e.b.replace('router:', 'router '))}</b><br>${fmtBytes(e.bytes)} · ${fmt(e.packets)} packets<br>${esc(e.apps.join(', '))}${e.issues ? `<br><b>! ${e.issues} conversation(s) with retransmissions/resets</b>` : ''}`));
+    g.addEventListener('mouseleave', hideTip);
+  });
+}
+
+// ------------------------------------------------------------------ AI
+function md(t) {  // small, safe markdown: escape first, then headings, bullets, bold, code
+  const lines = esc(t || '').split('\n');
+  let html = '', inList = false;
+  for (const raw of lines) {
+    let l = raw.replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+    const li = l.match(/^\s*(?:[-*]|\d+\.)\s+(.*)$/);
+    if (li) { if (!inList) { html += '<ul>'; inList = true; } html += `<li>${li[1]}</li>`; continue; }
+    if (inList) { html += '</ul>'; inList = false; }
+    const h = l.match(/^#{1,4}\s+(.*)$/);
+    html += h ? `<div class="md-h">${h[1]}</div>` : l.trim() ? `<p>${l}</p>` : '';
+  }
+  return html + (inList ? '</ul>' : '');
+}
+const aiBox = rid => INFO.ai_enabled ? `<div class="ai-box" data-ai="${rid}"><div class="ai-row"><button class="btn sm" data-ai-go>✦ Ask AI about this result</button><input data-ai-q placeholder="Optional question, e.g. why is the loss only on EF?"></div><div data-ai-out></div></div>` : '';
+function bindAiBox(root) {
+  const box = $('[data-ai]', root);
+  if (!box) return;
+  $('[data-ai-go]', box).onclick = async () => {
+    const out = $('[data-ai-out]', box);
+    out.innerHTML = `<div class="muted">${chip('running')} Claude is analysing the result…</div>`;
+    try {
+      const r = await api('/api/ai/analyze', { method: 'POST', body: { result_id: Number(box.dataset.ai), question: $('[data-ai-q]', box).value } });
+      out.innerHTML = `<div class="ai-reply">${md(r.reply)}</div><div class="help">AI-generated analysis (${esc(r.model || '')}) - verify before acting.</div>`;
+    } catch (e) { out.innerHTML = `<div class="hint">${esc(e.message)}</div>`; }
+  };
+}
+VIEWS.assistant = el => {
+  if (!INFO.ai_enabled) {
+    el.innerHTML = `<h1>AI assistant</h1><div class="card empty">The AI assistant is turned off. An administrator can enable it in <a href="#integrations">AI &amp; integrations</a>.</div>`;
+    return;
+  }
+  el.innerHTML = `<h1>AI assistant</h1><p class="sub">Ask about your network in plain language. The assistant reads NetProbe results, alerts and monitors${INFO.ai_tests ? ' and can run tests' : ''}, and explains what it finds. Answers are AI-generated: verify before acting.</p>
+    <div class="card chat"><div class="chat-log" data-log><div class="muted">Try: “Why did the branch RADIUS monitor fail last night?”, “Summarise today's failing tests”, “Is voice traffic keeping its EF marking to 10.20.0.6?”</div></div>
+    <form class="chat-in" data-f><textarea name="q" rows="2" placeholder="Ask the assistant…" required></textarea><button class="btn primary" type="submit">Send</button></form></div>`;
+  const hist = [], log = $('[data-log]', el), form = $('[data-f]', el);
+  const add = (who, html) => { const d = document.createElement('div'); d.className = 'msg ' + who; d.innerHTML = html; log.appendChild(d); log.scrollTop = 1e9; return d; };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const q = form.q.value.trim();
+    if (!q) return;
+    if (hist.length === 0) log.innerHTML = '';
+    form.q.value = '';
+    add('user', esc(q));
+    hist.push({ role: 'user', content: q });
+    const box = add('bot', `<div class="muted">${chip('running')} thinking…</div>`);
+    form.querySelector('button').disabled = true;
+    try {
+      const { id } = await api('/api/ai/chat', { method: 'POST', body: { messages: hist } });
+      for (;;) {
+        await new Promise(r => setTimeout(r, 1000));
+        const st = await api('/api/ai/chat/' + id);
+        const steps = st.steps.map(x => `<div class="step">${x.status === 'running' ? '●' : x.status === 'error' ? '✕' : '✓'} <span class="mono">${esc(x.tool)}</span> <span class="muted">${esc(JSON.stringify(x.input)).slice(0, 160)}</span></div>`).join('');
+        if (st.status === 'running') { box.innerHTML = steps + `<div class="muted">${chip('running')} working…</div>`; continue; }
+        if (st.status === 'error') { box.innerHTML = steps + `<div class="hint">${esc(st.error)}</div>`; hist.pop(); break; }
+        box.innerHTML = (steps ? `<details class="steps"><summary>${st.steps.length} tool call(s)</summary>${steps}</details>` : '') + `<div class="ai-reply">${md(st.reply)}</div>`;
+        hist.push({ role: 'assistant', content: st.reply });
+        break;
+      }
+    } catch (err) { box.innerHTML = `<div class="hint">${esc(err.message)}</div>`; hist.pop(); }
+    form.querySelector('button').disabled = false;
+    log.scrollTop = 1e9;
+  };
+  form.q.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); } });
+};
+VIEWS.integrations = async el => {
+  const s = await api('/api/settings');
+  el.innerHTML = `<h1>AI &amp; integrations</h1><p class="sub">Connect AI agents to this probe, and turn on Claude-powered analysis inside the portal.</p>
+    <div class="grid2"><div class="card"><h3 style="margin-top:0">AI agent connection (MCP)</h3>
+      <p class="muted">AI agents and assistants that support the Model Context Protocol (for example Claude Code, Claude Desktop, or your own agent) can connect to this probe, read results, alerts and monitors and, if allowed below, run tests.</p>
+      <div>${s.mcp_enabled ? chip('pass').replace('PASS', 'ENABLED') : '<span class="chip">○ NOT ENABLED</span>'}</div>
+      <div class="actions" style="margin-top:10px"><button class="btn primary" data-gen>${s.mcp_enabled ? 'Generate a new token' : 'Enable and generate token'}</button>${s.mcp_enabled ? '<button class="btn danger" data-rev>Revoke access</button>' : ''}</div>
+      <div data-tok></div>
+      <div class="help" style="margin-top:8px">Endpoint: <span class="mono">${esc(location.origin)}/mcp</span> (Streamable HTTP, bearer token). Serve the portal over HTTPS (--cert/--key) when agents connect over the network.</div></div>
+    <div class="card"><h3 style="margin-top:0">Built-in AI analysis (Claude)</h3>
+      <div data-form></div>
+      <div class="hint" style="margin-top:10px"><b>Privacy:</b> when you press Ask AI or use the assistant, the result data involved (host names, IP addresses, test details) is sent to Anthropic's API using your API key. Secrets such as RADIUS shared secrets are masked first. Nothing is sent while this is off.</div>
+      ${s.ai_sdk ? '' : '<div class="hint">The Anthropic Python SDK is not installed on this probe: run <code>sudo ./install.sh --with-ai</code> or <code>pip install anthropic</code>.</div>'}</div></div>
+    <div class="card"><h3 style="margin-top:0">AI activity log</h3><div data-log class="muted">Loading…</div></div>`;
+  buildForm($('[data-form]', el), [
+    { name: 'ai_enabled', label: 'Enable AI analysis and the AI assistant', type: 'checkbox', value: !!s.ai_enabled },
+    { name: 'anthropic_api_key', label: `Claude API key ${s.ai_key_set ? '(set via ' + s.ai_key_source + ' - leave blank to keep)' : ''}`, type: 'password', placeholder: s.ai_key_set ? '••••••••••••' : 'sk-ant-…', help: 'From the Claude Console (platform.claude.com). Stored on this probe only; never shown again. Or set ANTHROPIC_API_KEY for the service.' },
+    { name: 'ai_model', label: 'Model', value: s.ai_model, help: 'Default claude-opus-5-5.' },
+    { name: 'ai_allow_tests', label: 'Allow AI (assistant and connected agents) to run tests', type: 'checkbox', value: !!s.ai_allow_tests, help: 'Tests are capped (30 s bandwidth, 60 s capture); flood-mode tests are always refused for AI.' },
+  ], async v => {
+    if (!v.anthropic_api_key) delete v.anthropic_api_key;
+    try { await api('/api/settings', { method: 'POST', body: v }); await refreshSide(); VIEWS.integrations(el); } catch (e) { alert(e.message); }
+  }, 'Save');
+  $('[data-gen]', el).onclick = async () => {
+    const r = await api('/api/mcp/token', { method: 'POST' });
+    $('[data-tok]', el).innerHTML = `<div class="hint" style="margin-top:10px"><b>Copy this token now - it is shown only once.</b> Any earlier token stops working.<pre class="log">${esc(r.token)}</pre>
+      Claude Code:<pre class="log">claude mcp add --transport http netprobe ${esc(r.url)} \\
+  --header "Authorization: Bearer ${esc(r.token)}"</pre>Other MCP clients: server URL <span class="mono">${esc(r.url)}</span>, header <span class="mono">Authorization: Bearer &lt;token&gt;</span>.</div>`;
+    const b = $('[data-gen]', el); b.textContent = 'Generate a new token';
+  };
+  const rev = $('[data-rev]', el);
+  if (rev) rev.onclick = async () => { if (confirm('Revoke MCP access? Connected AI agents will be refused.')) { await api('/api/mcp/token', { method: 'DELETE' }); VIEWS.integrations(el); } };
+  const lg = await api('/api/ai/log').catch(() => []);
+  $('[data-log]', el).innerHTML = lg.length ? `<div class="tablewrap"><table><tr><th>Time</th><th>Caller</th><th>Tool</th><th>Arguments</th><th>Result</th><th class="num">ms</th></tr>${lg.map(x => `<tr><td class="muted">${fmtTime(x.ts)}</td><td>${esc(x.actor)}</td><td class="mono">${esc(x.tool)}</td><td class="mono">${esc(JSON.stringify(x.args)).slice(0, 140)}</td><td>${x.ok ? '✓ ok' : '✕ error'}</td><td class="num">${x.ms}</td></tr>`).join('')}</table></div>` : 'No AI tool calls since the portal started.';
+};
+
 // ---- QoS
 VIEWS.qos = el => {
   el.innerHTML = `<h1>QoS / DSCP tagging test</h1><p class="sub">Sends probes marked with each DSCP class to a NetProbe server. The far end reports the DSCP it <i>actually received</i>, so you can see whether
     the network trusts, re-marks or bleaches your markings, in both directions, along with per-class loss, latency and jitter.</p>
-    <div class="grid2"><div class="card" data-form></div><div data-out><div class="card empty">Needs a NetProbe listener on the far end (Throughput → Server, or <code>--server-only</code>).</div></div></div>`;
+    <div class="grid2"><div class="card" data-form></div><div data-out><div class="card empty">Needs a NetProbe listener on the far end (Bandwidth → Server, or <code>--server-only</code>).</div></div></div>`;
   const classes = DSCP.filter(([v]) => [0, 8, 10, 18, 24, 26, 34, 40, 46, 48].includes(Number(v)));
   testForm($('[data-form]', el), 'qos', [
     { name: 'host', label: 'NetProbe server address', required: true },
@@ -835,7 +1043,7 @@ VIEWS.reports = async el => {
   el.innerHTML = `<h1>Reports</h1><p class="sub">Network statistics across all stored test results.</p>
     <div class="card noprint"><div style="display:flex;gap:12px;flex-wrap:wrap;align-items:end" class="form">
       <div><label>Time range</label><select id="repRange"><option value="86400">Last 24 hours</option><option value="604800" selected>Last 7 days</option><option value="2592000">Last 30 days</option><option value="0">All time</option></select></div>
-      <div><label>Test type</label><select id="repKind"><option value="">All</option><option value="perf">Throughput</option><option value="qos">QoS</option><option value="trace">Traceroute</option><option value="service">Service tests</option></select></div>
+      <div><label>Test type</label><select id="repKind"><option value="">All</option><option value="perf">Bandwidth</option><option value="qos">QoS</option><option value="trace">Traceroute</option><option value="service">Service tests</option><option value="pcap">PCAP</option></select></div>
       <div class="actions" style="margin:0"><a class="btn" id="expCsv">⤓ CSV</a><a class="btn" id="expJson">⤓ JSON</a><a class="btn" id="expHtml" target="_blank">HTML report</a><button class="btn" onclick="print()">Print / PDF</button>
       <button class="btn danger" id="repClear">Delete all</button></div></div></div>
     <div id="repBody"></div>`;
@@ -927,7 +1135,7 @@ VIEWS.monitors = async (el, arg) => {
   el.innerHTML = `<h1>Monitors</h1><p class="sub">Scheduled tests that run continuously from this probe or from remote agents. Create one from any test page with <b>⏱ Schedule as monitor</b>.</p><div id="monList"><div class="empty">Loading…</div></div>`;
   const load = async () => {
     const mons = await api('/api/monitors');
-    if (!mons.length) { $('#monList').innerHTML = '<div class="card empty">No monitors yet.<br><br>Open <a href="#trace">Traceroute</a>, <a href="#services">Service tests</a>, <a href="#qos">QoS</a> or <a href="#perf">Throughput</a>, configure a test and press <b>⏱ Schedule as monitor</b>.</div>'; return; }
+    if (!mons.length) { $('#monList').innerHTML = '<div class="card empty">No monitors yet.<br><br>Open <a href="#trace">Traceroute</a>, <a href="#services">Service tests</a>, <a href="#qos">QoS</a> or <a href="#perf">Bandwidth</a>, configure a test and press <b>⏱ Schedule as monitor</b>.</div>'; return; }
     const hist = await Promise.all(mons.map(m => api(`/api/results?monitor_id=${m.id}&limit=40`).catch(() => [])));
     $('#monList').innerHTML = `<div class="legend"><span><i style="background:var(--good);border-radius:2px"></i>✓ pass</span><span><i style="background:var(--warning);border-radius:2px"></i>! warn</span><span><i style="background:var(--critical);border-radius:2px"></i>✕ fail</span><span>strip = last 40 runs, oldest → newest</span></div>
       <div class="mon-grid">${mons.map((m, i) => monitorCard(m, statusStrip(hist[i].slice().reverse()))).join('')}</div>`;
@@ -1012,7 +1220,7 @@ function alertsTable(rows, history = false) {
 function bindAlerts(el, reload) {
   $$('[data-aclr]', el).forEach(b => b.onclick = async () => { await api(`/api/alerts/${b.dataset.aclr}/clear`, { method: 'POST' }); refreshSide(); reload && reload(); });
 }
-const SCOPES = [['', 'Any monitored test'], ['perf', 'Throughput'], ['qos', 'QoS / voice'], ['trace', 'Traceroute'], ...Object.keys(METRICS).filter(k => k.startsWith('service/')).map(k => [k, 'Service: ' + k.split('/')[1].toUpperCase()])];
+const SCOPES = [['', 'Any monitored test'], ['perf', 'Bandwidth'], ['qos', 'QoS / voice'], ['trace', 'Traceroute'], ...Object.keys(METRICS).filter(k => k.startsWith('service/')).map(k => [k, 'Service: ' + k.split('/')[1].toUpperCase()])];
 const COND_TEXT = r => r.condition === 'status_fail' ? 'test fails' : r.condition === 'status_not_pass' ? 'test warns or fails' : r.condition === 'path_change' ? 'route changes' : `${r.metric} ${r.op} ${r.threshold}`;
 
 VIEWS.alerts = el => {
@@ -1122,7 +1330,7 @@ async function refreshSide() {
   } catch (e) { $('#sideFoot').textContent = 'portal offline'; }
 }
 const rendered = {};
-const ALWAYS = ['dashboard', 'reports', 'topology', 'monitors', 'alerts', 'agents', 'about', 'simulator'];
+const ALWAYS = ['dashboard', 'reports', 'topology', 'monitors', 'alerts', 'agents', 'about', 'simulator', 'integrations', 'assistant'];
 function route() {
   const [v, arg] = (location.hash || '#dashboard').slice(1).split('/');
   const name = VIEWS[v] ? v : 'dashboard';

@@ -145,3 +145,25 @@ details summary { cursor: pointer; color: var(--text-2); margin-top: 10px; }
   main { padding: 0; }
   .card { break-inside: avoid; }
 }
+
+/* PCAP findings */
+details.finding { background: var(--surface-2); border-radius: var(--radius); padding: 8px 12px; margin-bottom: 6px; }
+details.finding summary { cursor: pointer; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.finding-body { margin-top: 8px; display: grid; gap: 6px; }
+
+/* AI */
+.ai-box { margin: 12px 0; padding: 10px 12px; background: var(--surface-2); border-radius: var(--radius); }
+.ai-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.ai-row input { flex: 1; min-width: 200px; }
+.ai-reply { margin-top: 8px; line-height: 1.5; }
+.ai-reply p { margin: 4px 0; } .ai-reply ul { margin: 4px 0 4px 18px; padding: 0; }
+.ai-reply .md-h { font-weight: 650; margin-top: 10px; }
+.ai-reply code { background: var(--page); padding: 0 4px; border-radius: 4px; }
+.chat { display: flex; flex-direction: column; gap: 10px; }
+.chat-log { min-height: 280px; max-height: 60vh; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+.msg { max-width: 85%; padding: 9px 12px; border-radius: 10px; }
+.msg.user { align-self: flex-end; background: var(--s1); color: #fff; }
+.msg.bot { align-self: flex-start; background: var(--surface-2); }
+.msg .step { font-size: 12px; margin: 2px 0; }
+.chat-in { display: flex; gap: 8px; align-items: flex-end; }
+.chat-in textarea { flex: 1; }
