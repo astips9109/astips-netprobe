@@ -26,7 +26,8 @@ import uuid
 DEFAULT_MODEL = "claude-opus-5-5"
 TEST_ENDPOINTS = ["perf", "qos", "trace", "capture", "service/dns", "service/ntp", "service/icmp",
                   "service/radius", "service/print", "service/ad", "service/http", "service/mtu",
-                  "service/ports"]
+                  "service/ports", "service/dhcp", "service/syslog", "service/snmp", "service/tacacs",
+                  "service/sip"]
 MAX_TOOL_TEXT = 30000
 SECRET_WORDS = ("secret", "password", "passwd", "token", "api_key", "apikey", "community", "private_key")
 
@@ -122,6 +123,12 @@ class Toolbox:
                 "service/radius: servers, secret, username, password, mode pap|mab|status. "
                 "service/print: hosts. service/ad: domain, dcs, dns_server. service/http: urls. "
                 "service/mtu: hosts. service/ports: hosts, ports. "
+                "service/dhcp: servers, mode relay|broadcast, interface, full, expect_options. "
+                "service/syslog: servers, transport udp|tcp|tls, facility, severity, message. "
+                "service/snmp: hosts, mode get|walk|v3discovery|trap|inform, version 1|2c, community, oids. "
+                "service/tacacs: servers, secret, username, password, mode ascii|pap, author. "
+                "service/sip: server, transport udp|tcp|tls, mode options|register|call, duration, "
+                "dscp_signal, dscp_media. "
                 "Optionally run it from a remote agent with agent_id (see list_agents)."),
                 {"type": "object", "properties": {
                     "test": {"type": "string", "enum": TEST_ENDPOINTS},

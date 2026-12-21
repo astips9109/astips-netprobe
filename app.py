@@ -29,7 +29,7 @@ import time
 
 from flask import Flask, Response, jsonify, request, send_from_directory
 
-from netprobe import COPYRIGHT, DISCLAIMER, PRODUCT, __version__, agents, ai, pcap, perf, services, simulate, trace
+from netprobe import COPYRIGHT, DISCLAIMER, PRODUCT, __version__, agents, ai, infra, pcap, perf, services, simulate, trace
 from netprobe.alerts import AlertEngine
 from netprobe.db import DB
 from netprobe.jobs import JobManager
@@ -109,12 +109,17 @@ def prepare(endpoint, p):
         return "pcap", "capture", "%s %ss" % (p.get("interface") or "any", p.get("seconds", 30)), pcap.capture
     if endpoint.startswith("service/"):
         name = endpoint.split("/", 1)[1]
-        fn = services.SERVICE_TESTS.get(name)
+        fn = services.SERVICE_TESTS.get(name) or infra.TESTS.get(name)
         if not fn:
             raise ValueError("unknown service test")
         target = next((p[k] for k in ("server", "servers", "hosts", "urls", "domain", "dcs") if p.get(k)), "")
         if name == "dns" and not target:
             target = services.system_dns()
+        if name == "dhcp" and p.get("mode") == "broadcast":
+            target = str(p.get("interface") or "")
+            if not infra.IFACE_RE.match(target):
+                raise ValueError("invalid interface name")
+            return "service", name, "broadcast on " + target, fn
         for tok in re.split(r"[\s,]+", str(target)):
             if tok and not (URL_RE.match(tok) if name == "http" else HOST_RE.match(tok)):
                 raise ValueError("invalid target: %r" % tok)
@@ -398,7 +403,7 @@ def simulator_stop():
 def _monitor_out(m):
     m = dict(m)
     m["payload"] = json.loads(m["payload"])
-    for k in ("secret", "password"):
+    for k in ("secret", "password", "community"):
         if m["payload"].get(k):
             m["payload"][k] = "******"
     m["running"] = bool(running_monitors.get(m["id"]) and running_monitors[m["id"]].status == "running")
@@ -890,28 +895,48 @@ def main():
                     help="user:password the simulated RADIUS accepts (default: any)")
     ap.add_argument("--sim-vlan", default="", help="VLAN the simulated RADIUS returns on accept")
     ap.add_argument("--sim-tcp", default="", help="extra TCP ports to accept, e.g. 22,3389,8000-8010")
+    ap.add_argument("--sim-snmp-community", default=os.environ.get("NETPROBE_SIM_SNMP_COMMUNITY"),
+                    help="SNMP community the simulated agent accepts (or set NETPROBE_SIM_SNMP_COMMUNITY)")
+    ap.add_argument("--sim-opt", action="append", default=[], metavar="KEY=VALUE",
+                    help="DHCP simulator settings, e.g. dhcp_pool=10.9.0.100-10.9.0.150, dhcp_router=10.9.0.1, "
+                         "dhcp_option150=10.0.0.5, dhcp_option43=10.0.0.20 (WLC), dhcp_mode=local, "
+                         "dhcp_interface=eth1")
     a = ap.parse_args()
     SIM["cert_dir"] = os.path.dirname(os.path.abspath(a.db))
     print("%s v%s\n%s Proprietary software - authorized use only." % (PRODUCT, __version__, COPYRIGHT))
     if a.simulate:
         names = list(simulate.SERVICES) if a.simulate.strip() == "all" else re.split(r"[\s,]+", a.simulate)
         ru, _, rp = (a.sim_radius_user or "").partition(":")
-        if "radius" in names and not a.sim_radius_secret:
-            if a.simulate.strip() == "all":
-                names.remove("radius")
-                print("simulator: RADIUS skipped (no --sim-radius-secret / NETPROBE_SIM_SECRET)")
-            else:
-                sys.exit("--simulate radius needs --sim-radius-secret or NETPROBE_SIM_SECRET")
+        for svc, have, how in (("radius", a.sim_radius_secret, "--sim-radius-secret or NETPROBE_SIM_SECRET"),
+                               ("tacacs", a.sim_radius_secret, "--sim-radius-secret or NETPROBE_SIM_SECRET"),
+                               ("snmp", a.sim_snmp_community,
+                                "--sim-snmp-community or NETPROBE_SIM_SNMP_COMMUNITY")):
+            if svc in names and not have:
+                if a.simulate.strip() == "all":
+                    names.remove(svc)
+                    print("simulator: %s skipped (needs %s)" % (svc, how))
+                else:
+                    sys.exit("--simulate %s needs %s" % (svc, how))
+        opts = {}
+        for kv in a.sim_opt:
+            k, sep, v = kv.partition("=")
+            if not sep or not k.startswith("dhcp_"):
+                sys.exit("--sim-opt takes dhcp_*=value settings, e.g. dhcp_pool=10.9.0.100-10.9.0.150")
+            opts[k] = v
         try:
             cfg = simulate.parse_config({"services": names, "domain": a.sim_domain,
                                          "radius_secret": a.sim_radius_secret or "",
                                          "radius_user": ru, "radius_password": rp,
-                                         "vlan": a.sim_vlan, "extra_tcp": a.sim_tcp})
+                                         "vlan": a.sim_vlan, "extra_tcp": a.sim_tcp,
+                                         "snmp_community": a.sim_snmp_community or "", **opts})
         except ValueError as e:
             sys.exit("--simulate: %s" % e)
         sim = sim_start(cfg)
         for L in sim.listeners:
-            print("simulator %-7s %s/%-5d %s" % (L["service"], L["proto"], L["port"],
+            if L["handler"] == "rtp" and L["port"] != simulate.RTP_PORTS[0]:
+                continue
+            print("simulator %-7s %s/%-11s %s" % (L["service"], L["proto"], L["port"] if L["handler"] != "rtp"
+                                                  else "%d-%d" % (simulate.RTP_PORTS[0], simulate.RTP_PORTS[-1]),
                                                  "listening" if L["ok"] else "NOT AVAILABLE: " + L["error"]))
     if a.server_only:
         for port in perf.port_list(a.listen or "", perf.DEFAULT_PORT):

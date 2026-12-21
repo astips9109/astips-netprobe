@@ -26,15 +26,17 @@ import subprocess
 import threading
 import time
 
-from . import __version__
+from . import __version__, infra
 from .perf import IP_RECVTOS, recv_tos
 from .services import (NTP_DELTA, QTYPE_NAMES, _ber, _ber_int, _ber_read, _dec_name,
                        _enc_name)
 
 SERVICES = {
     "dns": "DNS", "ntp": "NTP", "radius": "RADIUS / ISE", "print": "Printing",
-    "ad": "AD / Domain controller", "http": "HTTP / HTTPS", "tcp": "Extra TCP ports",
+    "ad": "AD / Domain controller", "http": "HTTP / HTTPS", "dhcp": "DHCP", "syslog": "Syslog",
+    "snmp": "SNMP agent + traps", "tacacs": "TACACS+", "sip": "SIP + RTP echo", "tcp": "Extra TCP ports",
 }
+RTP_PORTS = range(40000, 40020)
 # (service, proto, port, handler name, tls)
 LISTENERS = {
     "dns": [("udp", 53, "dns_udp", False), ("tcp", 53, "dns_tcp", False)],
@@ -48,7 +50,15 @@ LISTENERS = {
            ("tcp", 636, "ldap", True), ("tcp", 3268, "ldap", False), ("tcp", 3269, "ldap", True),
            ("tcp", 5985, "accept", False), ("tcp", 9389, "accept", False)],
     "http": [("tcp", 80, "http", False), ("tcp", 443, "http", True)],
+    "dhcp": [("udp", 67, "dhcp", False)],
+    "syslog": [("udp", 514, "syslog", False), ("tcp", 514, "syslog", False), ("tcp", 6514, "syslog", True)],
+    "snmp": [("udp", 161, "snmp", False), ("udp", 162, "snmptrap", False)],
+    "tacacs": [("tcp", 49, "tacacs", False)],
+    "sip": [("udp", 5060, "sip", False), ("tcp", 5060, "sip", False), ("tcp", 5061, "sip", True)] +
+           [("udp", p, "rtp", False) for p in RTP_PORTS],
 }
+UDP_WITH_DSCP = {"sip", "rtp"}       # handlers that are given the DSCP the request arrived with
+TCP_STREAMING = {"syslog", "tacacs", "sip"}  # long-lived connections: handlers log each message themselves
 MAX_CONN = 256
 CONN_TIMEOUT = 15
 MAX_BODY = 64 * 1024 * 1024
@@ -95,7 +105,7 @@ def make_cert(directory, cn):
 class Simulator:
     def __init__(self, services, bind="0.0.0.0", domain="netprobe.test", answer_ip="",
                  radius_secret="", radius_user="", radius_password="", vlan="",
-                 extra_tcp=(), cert_dir="data"):
+                 extra_tcp=(), cert_dir="data", snmp_community="", dhcp=None):
         self.services = [s for s in SERVICES if s in set(services)]
         if "ad" in self.services:  # a DC also serves DNS (SRV discovery) and time
             for dep in ("dns", "ntp"):
@@ -115,6 +125,12 @@ class Simulator:
         self.conn_sem = threading.BoundedSemaphore(MAX_CONN)
         self.lock = threading.Lock()
         self.jobs_received = 0
+        self.syslog_messages = 0
+        self.dhcp = infra.DhcpSim(self.domain, **(dhcp or {})) if "dhcp" in self.services else None
+        self.snmp = infra.SnmpSim(snmp_community, self.domain) if "snmp" in self.services else None
+        self.tacacs = (infra.TacacsSim(radius_secret, radius_user, radius_password)
+                       if "tacacs" in self.services else None)
+        self.sip = infra.SipSim(RTP_PORTS, radius_user) if "sip" in self.services else None
 
     # ------------------------------------------------------------- lifecycle
     def start(self):
@@ -147,6 +163,10 @@ class Simulator:
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 if proto == "udp" and fam == socket.AF_INET:
                     s.setsockopt(socket.IPPROTO_IP, IP_RECVTOS, 1)
+                if handler == "dhcp":
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    if self.dhcp.iface:  # answer local broadcasts on this interface only
+                        s.setsockopt(socket.SOL_SOCKET, infra.SO_BINDTODEVICE, self.dhcp.iface.encode())
                 s.bind((self.bind, port))
                 if proto == "tcp":
                     s.listen(128)
@@ -182,9 +202,39 @@ class Simulator:
                 "radius": {"secret_set": bool(self.secret), "user": self.r_user or "(any)",
                            "vlan": self.vlan},
                 "extra_tcp": self.extra_tcp, "jobs_received": self.jobs_received,
-                "listeners": [{k: v for k, v in L.items() if k not in ("sock", "handler")}
-                              for L in self.listeners],
+                "counters": self._counters(), "dhcp": self.dhcp.status() if self.dhcp else None,
+                "snmp": {"community_set": True} if self.snmp else None,
+                "listeners": self._listener_rows(),
                 "events": list(self.events)[::-1][:150]}
+
+    def _counters(self):
+        c = {}
+        if "print" in self.services:
+            c["Print jobs received"] = self.jobs_received
+        if self.dhcp:
+            c["DHCP leases"] = len(self.dhcp.status()["leases"])
+        if self.snmp:
+            c["Traps received"] = self.snmp.traps
+        if "syslog" in self.services:
+            c["Syslog messages"] = self.syslog_messages
+        if self.sip:
+            c["Calls answered"] = self.sip.calls
+        return c
+
+    def _listener_rows(self):
+        rows, rtp = [], [L for L in self.listeners if L["handler"] == "rtp"]
+        for L in self.listeners:
+            if L["handler"] == "rtp":
+                if L is rtp[0]:  # the RTP echo port range is shown as one row
+                    last = max(rtp, key=lambda x: x["last_ts"] or 0)
+                    rows.append({"service": "sip", "proto": "udp", "port": "%d-%d" % (rtp[0]["port"], rtp[-1]["port"]),
+                                 "tls": False, "ok": all(x["ok"] for x in rtp),
+                                 "error": next((x["error"] for x in rtp if x["error"]), None),
+                                 "hits": sum(x["hits"] for x in rtp), "last_peer": last["last_peer"],
+                                 "last_ts": last["last_ts"], "label": "RTP echo"})
+                continue
+            rows.append({k: v for k, v in L.items() if k not in ("sock", "handler")})
+        return rows
 
     def event(self, L, service, detail, peer=None, dscp=None):
         ev = {"ts": time.time(), "service": service, "detail": detail, "peer": peer, "dscp": dscp}
@@ -208,13 +258,25 @@ class Simulator:
             tos = recv_tos(anc)
             dscp = tos >> 2 if tos is not None else None
             try:
-                reply, detail = getattr(self, "u_" + L["handler"])(data, peer)
+                fn = getattr(self, "u_" + L["handler"])
+                reply, detail = fn(data, peer, dscp) if L["handler"] in UDP_WITH_DSCP else fn(data, peer)
             except Exception as e:  # noqa: BLE001 - malformed input must never kill the loop
                 reply, detail = None, "malformed request (%s)" % type(e).__name__
-            self.event(L, L["service"], detail, peer[0], dscp)
-            if reply:
+            if detail is None:  # counted, but not worth an event (e.g. every RTP packet)
+                with self.lock:
+                    L["hits"] += 1
+                    L["last_peer"], L["last_ts"] = peer[0], time.time()
+            else:
+                self.event(L, L["service"], detail, peer[0], dscp)
+            for r in reply if isinstance(reply, list) else [reply] if reply else []:
+                if not isinstance(r, dict):
+                    r = {"data": r}
                 try:
-                    s.sendto(reply, peer)
+                    if r.get("tos") is not None:
+                        s.sendmsg([r["data"]], [(socket.IPPROTO_IP, socket.IP_TOS, struct.pack("i", r["tos"]))],
+                                  0, r.get("to") or peer)
+                    else:
+                        s.sendto(r["data"], r.get("to") or peer)
                 except OSError:
                     pass
 
@@ -237,6 +299,7 @@ class Simulator:
         detail = "connected"
         try:
             conn.settimeout(CONN_TIMEOUT)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if tls_ctx:
                 try:
                     conn = tls_ctx.wrap_socket(conn, server_side=True)
@@ -244,7 +307,9 @@ class Simulator:
                 except (ssl.SSLError, OSError) as e:
                     detail = "TLS handshake failed (%s)" % (getattr(e, "reason", None) or e)
                     return
-            if L["handler"] != "accept":
+            if L["handler"] in TCP_STREAMING:
+                detail = getattr(self, "t_" + L["handler"])(conn, peer, L)
+            elif L["handler"] != "accept":
                 detail = getattr(self, "t_" + L["handler"])(conn, peer) or detail
         except (OSError, ValueError, IndexError, struct.error) as e:
             detail = "%s (%s)" % (detail, type(e).__name__)
@@ -254,7 +319,8 @@ class Simulator:
             except OSError:
                 pass
             self.conn_sem.release()
-            self.event(L, L["service"], detail, peer[0])
+            if detail is not None:
+                self.event(L, L["service"], detail, peer[0])
 
     # ------------------------------------------------------------- DNS
     def _addr_for(self, peer_ip):
@@ -579,6 +645,77 @@ class Simulator:
         reply, detail, _ = self.ldap_respond(data)
         return reply, "CLDAP " + detail
 
+    # ------------------------------------------------------------- DHCP / Syslog / SNMP / TACACS+ / SIP
+    def u_dhcp(self, data, peer):
+        return self.dhcp.handle(data, peer)
+
+    def u_syslog(self, data, peer):
+        self.syslog_messages += 1
+        return None, infra.syslog_detail(infra.syslog_parse(data))
+
+    def t_syslog(self, conn, peer, L):
+        conn.settimeout(300)
+        buf, n = b"", 0
+        while self.running:
+            try:
+                chunk = conn.recv(65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while buf:
+                m = re.match(rb"(\d{1,5}) ", buf)
+                if m:  # octet counting (RFC 6587 / RFC 5425)
+                    ln = int(m.group(1))
+                    if len(buf) < m.end() + ln:
+                        break
+                    msg, buf = buf[m.end():m.end() + ln], buf[m.end() + ln:]
+                elif b"\n" in buf:
+                    msg, _, buf = buf.partition(b"\n")
+                elif len(buf) > 65536:
+                    msg, buf = buf, b""
+                else:
+                    break
+                if msg.strip():
+                    n += 1
+                    self.syslog_messages += 1
+                    self.event(L, "syslog", infra.syslog_detail(infra.syslog_parse(msg)), peer[0])
+        return None if n else "connected, no messages"
+
+    def u_snmp(self, data, peer):
+        return self.snmp.handle(data, peer)
+
+    def u_snmptrap(self, data, peer):
+        return self.snmp.handle_trap(data, peer)
+
+    def t_tacacs(self, conn, peer, L):
+        return self.tacacs.serve(conn, peer, lambda d: self.event(L, "tacacs", d, peer[0]))
+
+    def u_sip(self, data, peer, dscp):
+        if not data.strip():  # keep-alive
+            return None, None
+        replies, detail = self.sip.handle(data, peer, "UDP", dscp, local_ip_for(peer[0]))
+        return replies, detail
+
+    def t_sip(self, conn, peer, L):
+        conn.settimeout(300)
+        buf, transport = b"", "TLS" if isinstance(conn, ssl.SSLSocket) else "TCP"
+        while self.running:
+            try:
+                msg, buf = infra.sip_read_stream(conn, buf)
+            except (EOFError, OSError, ValueError):
+                break
+            replies, detail = self.sip.handle(msg, peer, transport, None, local_ip_for(peer[0]))
+            if detail:
+                self.event(L, "sip", detail, peer[0])
+            for r in replies:
+                conn.sendall(r)
+        return None
+
+    def u_rtp(self, data, peer, dscp):
+        return self.sip.rtp(data, peer, dscp)
+
     def u_count(self, data, peer):
         return None, "%d-byte datagram received" % len(data)
 
@@ -742,10 +879,29 @@ def parse_config(p):
     vlan = str(p.get("vlan") or "").strip()
     if vlan and not re.match(r"^[A-Za-z0-9_.-]{1,32}$", vlan):
         raise ValueError("invalid VLAN (number or name)")
-    secret = p.get("radius_secret") or ""
-    if "radius" in services and not secret:
-        raise ValueError("a RADIUS shared secret is required to simulate RADIUS")
+    secret = p.get("secret") or p.get("radius_secret") or ""
+    for svc, name in (("radius", "RADIUS"), ("tacacs", "TACACS+")):
+        if svc in services and not secret:
+            raise ValueError("a shared secret is required to simulate %s" % name)
+    community = str(p.get("snmp_community") or "")
+    if "snmp" in services and not re.match(r"^[\x21-\x7e]{1,64}$", community):
+        raise ValueError("an SNMP community (1-64 printable characters, no spaces) is required to simulate SNMP")
+    dhcp = None
+    if "dhcp" in services:
+        iface = (p.get("dhcp_interface") or "").strip() if p.get("dhcp_mode") == "local" else ""
+        if p.get("dhcp_mode") == "local" and not iface:
+            raise ValueError("choose the interface the simulated DHCP server may answer on")
+        if iface and not infra.IFACE_RE.match(iface):
+            raise ValueError("invalid interface name")
+        o43 = (p.get("dhcp_option43") or "").strip()
+        if o43.lower().startswith("0x") and not re.match(r"^0x([0-9a-fA-F]{2}){1,255}$", o43):
+            raise ValueError("option 43 hex must look like 0xf104c0a80105")
+        dhcp = dict(pool=(p.get("dhcp_pool") or "").replace(" ", ""), mask=(p.get("dhcp_mask") or "").strip(),
+                    router=(p.get("dhcp_router") or "").strip(), dns=p.get("dhcp_dns") or "",
+                    option150=p.get("dhcp_option150") or "", option43=o43,
+                    lease=max(60, min(int(p.get("dhcp_lease") or 600), 86400)), interface=iface)
+        infra.DhcpSim(domain, **dhcp)  # validate now, so errors reach the form
     return dict(services=services, bind=bind, domain=domain, answer_ip=answer_ip,
                 radius_secret=secret, radius_user=(p.get("radius_user") or "").strip(),
                 radius_password=p.get("radius_password") or "", vlan=vlan,
-                extra_tcp=[x for x in extra])
+                extra_tcp=[x for x in extra], snmp_community=community, dhcp=dhcp)

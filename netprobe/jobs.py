@@ -7,7 +7,7 @@ import time
 import traceback
 import uuid
 
-SENSITIVE = {"secret", "password", "passwd", "key", "token"}
+SENSITIVE = {"secret", "password", "passwd", "key", "token", "community"}
 
 
 def redact(params):

@@ -423,7 +423,36 @@ function renderTrace(el, j, live) {
   barChart($('[data-c]', el), hops.filter(h => h.avg !== null).map(h => ({ label: `${h.ttl}  ${h.ip}`, value: h.avg, color: 'var(--s1)', tip: hopTip(h) })), { unit: 'ms', labelW: 140 });
 }
 
+const rowCard = (r, title, body) => `<div class="card" style="background:var(--surface-2)"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${chip(r.status)} ${title}</div>${r.hint ? `<div class="hint">${esc(r.hint)}</div>` : ''}${r.error ? `<div class="hint">${esc(r.error)}</div>` : ''}${body || ''}</div>`;
+const optTable = opts => opts && opts.length ? `<table>${opts.map(o => `<tr><td class="muted">${esc(o.code)}</td><td class="muted">${esc(o.name)}</td><td class="mono">${esc(o.value)}</td></tr>`).join('')}</table>` : '';
+const FIND_ICON = { info: 'i', warn: '!', fail: '✕' };
 const SERVICE_RENDER = {
+  dhcp(el, j) {
+    el.innerHTML = (j.data.rows || []).map(r => rowCard(r, `<b>${esc(r.server)}</b> → <b>${esc(r.result)}</b> <span class="muted">${r.offered_ip ? 'offered ' + esc(r.offered_ip) + ' by ' + esc(r.server_id) + ' in ' + r.offer_ms + ' ms' : ''}${r.ack_ms ? ' · ACK in ' + r.ack_ms + ' ms' : ''}${r.released ? ' · released' : ''} · client MAC ${esc(r.mac)}${r.relay_address ? ' · relay address ' + esc(r.relay_address) : ''}</span>`,
+      `${(r.offers || []).length > 1 ? `<h3>Servers that answered</h3><table>${r.offers.map(o => `<tr><td class="mono">${esc(o.server_id)}</td><td>offered ${esc(o.ip)}</td></tr>`).join('')}</table>` : ''}${r.options ? '<h3>Options received</h3>' + optTable(r.options) : ''}`)).join('');
+  },
+  syslog(el, j) {
+    el.innerHTML = (j.data.rows || []).map(r => rowCard(r, `<b>${esc(r.server)}</b> ${esc(r.transport.toUpperCase())}/${r.port} → <b>${esc(r.result)}</b> <span class="muted">${r.sent} message(s)${r.connect_ms ? ' · connect ' + r.connect_ms + ' ms' : ''}${r.tls ? ' · ' + esc(r.tls) : ''}</span>`,
+      `${r.note ? `<div class="muted" style="margin-top:6px">${esc(r.note)}</div>` : ''}<div style="margin-top:6px">Search token: <span class="mono">${esc(r.token)}</span></div>`)).join('');
+  },
+  snmp(el, j) {
+    el.innerHTML = (j.data.rows || []).map(r => rowCard(r, `<b>${esc(r.host)}</b> <span class="muted">${esc(r.version)} udp/${r.port}</span> → <b>${esc(r.result)}</b> <span class="muted">${r.ms ? r.ms + ' ms' : ''}${r.error_status ? ' · error ' + esc(r.error_status) : ''}</span>`,
+      `${r.note ? `<div class="muted" style="margin-top:6px">${esc(r.note)}</div>` : ''}${r.engine_id ? kv({ 'Engine ID': r.engine_id, Vendor: r.enterprise, 'Engine ID format': r.engine_id_value, 'Engine boots': r.engine_boots, 'Engine uptime': r.engine_uptime }) : ''}
+       ${(r.varbinds || []).length && !r.engine_id ? `<div class="tablewrap" style="max-height:420px"><table><tr><th>Object</th><th>Type</th><th>Value</th></tr>${r.varbinds.map(v => `<tr><td class="mono" title="${esc(v.oid)}">${esc(v.name)}</td><td class="muted">${esc(v.type)}</td><td class="mono">${esc(v.value)}</td></tr>`).join('')}</table></div>` : ''}`)).join('');
+  },
+  tacacs(el, j) {
+    el.innerHTML = (j.data.rows || []).map(r => rowCard(r, `<b>${esc(r.server)}</b>:${r.port} → <b>${esc(r.authen)}</b> <span class="muted">${esc(r.mode)} login as ${esc(r.user)}${r.authen_ms ? ' in ' + r.authen_ms + ' ms' : ''}</span>`,
+      r.author ? kv({ 'Authorization (service=shell)': r.author, 'Attributes returned': (r.author_args || []).join(', ') || '(none)', Prompts: (r.prompts || []).join(' / ') }) : '')).join('');
+  },
+  sip(el, j) {
+    const r = (j.data.rows || [])[0] || {}, m = r.rtp;
+    const dscpTxt = o => Object.entries(o || {}).map(([d, n]) => `${DSCP_NAME[d] || d}: ${n}`).join(', ') || '–';
+    el.innerHTML = `${m ? `<div class="tiles">${tile('MOS', mosCell(m.mos))}${tile('Loss', fmt(m.loss_pct, 2), '%')}${tile('Jitter', fmt(m.jitter_ms, 2), 'ms')}${tile('Round trip', fmt(m.rtt.avg, 2), 'ms')}${tile('Call setup', fmt(r.setup_ms, 1), 'ms')}</div>` : ''}
+      ${rowCard(r, `<b>${esc(r.server)}</b> ${esc(r.transport)}/${r.port} ${esc(r.mode)} → <b>${esc(r.result)}</b> <span class="muted">${r.rtt_ms ? r.rtt_ms + ' ms' : ''}${r.tls ? ' · ' + esc(r.tls) : ''}</span>`,
+        `${(r.findings || []).map(f => `<div class="${f.level === 'info' ? 'muted' : 'hint'}" style="margin-top:6px">${FIND_ICON[f.level]} ${esc(f.text)}</div>`).join('')}
+         ${kv({ 'Server software': r.server_agent, 'This probe (local)': r.local, 'Seen by server as': r.seen_as, 'Far end': r.far_end, 'Signalling DSCP at far end': r.signal_dscp_received !== undefined ? DSCP_NAME[r.signal_dscp_received] || r.signal_dscp_received : null, 'SIP ALG detected': r.sip_alg === undefined ? null : r.sip_alg ? 'YES - SDP was rewritten' : 'no', 'Media sent to': r.media_to, 'Methods allowed': r.allow })}
+         ${m ? `<h3>RTP media</h3>${kv({ 'Packets sent / echoed': `${m.sent} / ${m.received}`, 'DSCP at far end (forward)': dscpTxt(m.dscp_forward_seen), 'DSCP arriving back (return)': dscpTxt(m.dscp_return_seen), 'RTT min / avg / max ms': `${fmt(m.rtt.min, 2)} / ${fmt(m.rtt.avg, 2)} / ${fmt(m.rtt.max, 2)}` })}` : ''}`)}`;
+  },
   dns(el, j) {
     const s = j.summary, rows = j.data.rows || [];
     el.innerHTML = `<div class="tiles">${tile('Server', esc(s.server))}${tile('Queries', fmt(s.queries))}${tile('Failed', fmt(s.failed))}${tile('Avg latency', fmt(s.avg_ms, 3), 'ms')}${tile('Max latency', fmt(s.max_ms, 3), 'ms')}</div>
@@ -714,6 +743,48 @@ const SERVICE_FORMS = {
     { name: 'hosts', label: 'Destinations', type: 'textarea', placeholder: '10.0.0.10 vpn-peer.example.com', help: 'Finds the largest packet that crosses the path without fragmentation (DF set). Detects tunnels/VPN overhead and PMTUD black holes. Needs root.' },
     [{ name: 'max_mtu', label: 'Upper bound (bytes)', type: 'number', value: 9000 }, { name: 'timeout', label: 'Probe timeout (s)', type: 'number', value: 1, step: 'any' }],
   ] },
+  dhcp: { label: 'DHCP', fields: () => [
+    { name: 'mode', label: 'Test type', type: 'select', options: [['relay', 'Ask DHCP server(s) directly (as a relay agent)'], ['broadcast', 'Broadcast on a local interface (tests ip helper)']] },
+    { name: 'servers', label: 'DHCP servers', placeholder: '10.0.0.5 10.0.0.6', show: v => v.mode !== 'broadcast', help: 'The probe acts as a relay agent for its own subnet: the server needs a scope for it. Works across routed networks.' },
+    { name: 'interface', label: 'Interface', placeholder: 'eth0', show: v => v.mode === 'broadcast', help: 'Sends a DISCOVER like a new client on this VLAN. Every server that answers is listed, so rogue DHCP servers show up.' },
+    [{ name: 'full', label: 'Complete the lease (REQUEST/ACK, then RELEASE)', type: 'checkbox' }, { name: 'expect_options', label: 'Options that must be present', placeholder: '3,6,150,43' }],
+    [{ name: 'mac', label: 'Client MAC (blank = random test MAC)', placeholder: '02:4e:50:00:00:01' }, { name: 'timeout', label: 'Timeout (s)', type: 'number', value: 4, step: 'any' }],
+    { name: 'dhcp_note', type: 'note', html: '<div class="help">Needs root (ports 67/68). A DISCOVER reserves an address briefly; with "complete the lease" the address is released straight after.</div>' },
+  ] },
+  syslog: { label: 'Syslog', fields: () => [
+    { name: 'servers', label: 'Syslog collectors', placeholder: '10.0.0.30 siem.corp.local', required: true },
+    [{ name: 'transport', label: 'Transport', type: 'select', options: [['udp', 'UDP 514'], ['tcp', 'TCP 514'], ['tls', 'TLS 6514']] }, { name: 'port', label: 'Port (blank = default)', type: 'number', value: '' }],
+    [{ name: 'facility', label: 'Facility', type: 'select', value: 'local0', options: ['kern', 'user', 'mail', 'daemon', 'auth', 'syslog', 'local0', 'local1', 'local2', 'local3', 'local4', 'local5', 'local6', 'local7'] },
+     { name: 'severity', label: 'Severity', type: 'select', value: 'info', options: ['emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug'] }],
+    [{ name: 'fmt', label: 'Format', type: 'select', options: [['rfc5424', 'RFC 5424'], ['rfc3164', 'RFC 3164 (BSD)']] }, { name: 'count', label: 'Messages', type: 'number', value: 1 }],
+    { name: 'message', label: 'Message text', value: 'AST-IP NetProbe syslog test', help: 'A unique token is added so you can find the message in the collector.' },
+    [{ name: 'dscp', label: 'DSCP marking', type: 'select', value: '0', options: DSCP }, { name: 'verify_tls', label: 'Verify TLS certificate', type: 'checkbox', show: v => v.transport === 'tls' }],
+  ] },
+  snmp: { label: 'SNMP', fields: () => [
+    { name: 'hosts', label: 'Devices', type: 'textarea', placeholder: '10.0.0.1 core-sw01.corp.local', required: true },
+    [{ name: 'mode', label: 'Test type', type: 'select', options: [['get', 'GET system information'], ['walk', 'WALK a subtree'], ['v3discovery', 'SNMPv3 discovery (no credentials)'], ['inform', 'Send an INFORM (confirmed) to a receiver'], ['trap', 'Send a trap to a receiver']] },
+     { name: 'version', label: 'Version', type: 'select', value: '2c', options: [['2c', 'v2c'], ['1', 'v1']], show: v => v.mode !== 'v3discovery' }],
+    { name: 'community', label: 'Community', type: 'password', show: v => v.mode !== 'v3discovery' },
+    { name: 'oids', label: 'OIDs (numeric; blank = system group)', placeholder: '1.3.6.1.2.1.1.5.0', show: v => v.mode === 'get' || v.mode === 'walk' },
+    [{ name: 'timeout', label: 'Timeout (s)', type: 'number', value: 2, step: 'any' }, { name: 'retries', label: 'Retries', type: 'number', value: 1 }],
+    { name: 'dscp', label: 'DSCP marking', type: 'select', value: '0', options: DSCP },
+  ] },
+  tacacs: { label: 'TACACS+', fields: () => [
+    { name: 'servers', label: 'TACACS+ servers (ISE PSNs)', placeholder: '10.0.0.21 10.0.0.22', required: true },
+    { name: 'secret', label: 'Shared key', type: 'password', required: true, help: 'This probe\'s IP must be a network device with TACACS+ enabled and this key.' },
+    [{ name: 'username', label: 'Username', required: true }, { name: 'password', label: 'Password', type: 'password' }],
+    [{ name: 'mode', label: 'Login type', type: 'select', options: [['ascii', 'ASCII (like a switch login)'], ['pap', 'PAP']] }, { name: 'port', label: 'Port', type: 'number', value: 49 }],
+    { name: 'author', label: 'Also test shell authorization (privilege level)', type: 'checkbox', value: true },
+  ] },
+  sip: { label: 'SIP / Voice', fields: () => [
+    { name: 'server', label: 'SIP server / PBX / SBC', placeholder: '10.0.0.40', required: true },
+    [{ name: 'mode', label: 'Test type', type: 'select', options: [['options', 'OPTIONS ping'], ['register', 'REGISTER'], ['call', 'Call + RTP media test']] },
+     { name: 'transport', label: 'Transport', type: 'select', options: [['udp', 'UDP 5060'], ['tcp', 'TCP 5060'], ['tls', 'TLS 5061']] }],
+    [{ name: 'user', label: 'SIP user', value: 'netprobe' }, { name: 'domain', label: 'Domain (blank = server)' }],
+    [{ name: 'duration', label: 'Call length (s, max 60)', type: 'number', value: 10, show: v => v.mode === 'call' }, { name: 'port', label: 'Port (blank = default)', type: 'number', value: '' }],
+    [{ name: 'dscp_signal', label: 'Signalling DSCP', type: 'select', value: '24', options: DSCP }, { name: 'dscp_media', label: 'Media DSCP', type: 'select', value: '46', options: DSCP, show: v => v.mode === 'call' }],
+    { name: 'sip_note', type: 'note', html: '<div class="help">The call test sends G.711 RTP and measures what comes back, so the far end must echo media: use the <a href="#simulator">Service simulator</a> (SIP + RTP echo). Against any SIP server it also detects NAT, and against the simulator it detects SIP ALGs and DSCP re-marking.</div>' },
+  ] },
   ports: { label: 'TCP ports', fields: () => [
     { name: 'hosts', label: 'Hosts', type: 'textarea', placeholder: '10.0.0.10 10.0.0.11' },
     { name: 'ports', label: 'Ports (list and ranges)', value: '22,53,80,88,135,389,443,445,636,3389', help: 'e.g. 20-25,80,443,8000-8100 (max 2048 ports)' },
@@ -729,7 +800,12 @@ VIEWS.services = el => {
     $('#svcOut').innerHTML = '<div class="card empty">Configure and run the test.</div>';
     testForm($('#svcForm'), 'service/' + k, SERVICE_FORMS[k].fields(), $('#svcOut'),
       ['icmp', 'ad'].includes(k) ? SERVICE_RENDER[k] : null,
-      v => { if (v.dscp !== undefined) v.dscp = Number(v.dscp); return v; });
+      v => {
+        for (const k of ['dscp', 'dscp_signal', 'dscp_media']) if (v[k] !== undefined) v[k] = Number(v[k]);
+        for (const k of ['port']) if (v[k] === 0 || v[k] === '') delete v[k];
+        delete v.dhcp_note; delete v.sip_note;
+        return v;
+      });
   };
   $$('#svcTabs button').forEach(b => b.onclick = () => pick(b.dataset.svc));
   pick('dns');
@@ -737,16 +813,19 @@ VIEWS.services = el => {
 
 // ---- Service simulator
 const SIM_SERVICES = [['dns', 'DNS (udp+tcp 53)'], ['ntp', 'NTP (udp 123)'], ['radius', 'RADIUS / ISE (udp 1812, 1813)'],
-  ['print', 'Printing (9100, 515, 631)'], ['ad', 'AD / DC (88, 135, 139, 389, 445, 464, 636, 3268, 3269, 5985, 9389 + DNS, NTP)'], ['http', 'HTTP / HTTPS (80, 443)']];
+  ['print', 'Printing (9100, 515, 631)'], ['ad', 'AD / DC (88, 135, 139, 389, 445, 464, 636, 3268, 3269, 5985, 9389 + DNS, NTP)'], ['http', 'HTTP / HTTPS (80, 443)'],
+  ['dhcp', 'DHCP (udp 67)'], ['syslog', 'Syslog collector (udp+tcp 514, tls 6514)'], ['snmp', 'SNMP agent + trap receiver (udp 161, 162)'],
+  ['tacacs', 'TACACS+ (tcp 49)'], ['sip', 'SIP + RTP echo (5060 udp+tcp, 5061 tls, RTP udp 40000-40019)']];
 let simPoll = null;
 VIEWS.simulator = el => {
-  el.innerHTML = `<h1>Service simulator</h1><p class="sub">Make a NetProbe probe answer like a DNS, NTP, RADIUS, print, domain controller or web server. Run it on the far-end probe, then point the <a href="#services">Service tests</a> at that probe's address to prove routing, ACLs, firewall rules, NAT and QoS end to end, before the real servers exist.</p>
+  el.innerHTML = `<h1>Service simulator</h1><p class="sub">Make a NetProbe probe answer like a DNS, NTP, RADIUS, TACACS+, DHCP, syslog, SNMP, SIP/voice, print, domain controller or web server. Run it on the far-end probe, then point the <a href="#services">Service tests</a> at that probe's address to prove routing, ACLs, firewall rules, NAT and QoS end to end, before the real servers exist.</p>
     <div class="grid2"><div class="card"><div data-form></div>
       <div class="muted" style="margin-top:12px">Headless far end (no portal):<pre class="log">sudo NETPROBE_SIM_SECRET=&lt;secret&gt; netprobe --server-only \\
   --simulate all --sim-domain corp.example.com</pre>
       <b>Only run the simulator on test networks or isolated segments.</b> It answers every DNS name with this probe's address and accepts RADIUS logins, so clients that reach it by mistake would be misdirected. Ports below 1024 need root.</div></div>
     <div data-status><div class="card empty">Loading…</div></div></div>`;
   const agentOpts = [['', 'This probe (local)'], ...AGENTS.map(a => [String(a.id), 'Agent: ' + a.name])];
+  const has = (v, ...names) => names.some(n => (v.services || []).includes(n));
   let target = '';
   const q = () => target ? '?agent=' + encodeURIComponent(target) : '';
   const f = buildForm($('[data-form]', el), [
@@ -755,10 +834,17 @@ VIEWS.simulator = el => {
     { name: 'extra_tcp', label: 'Extra TCP ports to accept (optional)', placeholder: '22,3389,8000-8010', help: 'Connections are accepted and closed: useful to prove firewall rules for any application port.' },
     [{ name: 'domain', label: 'Domain (DNS / AD)', value: 'netprobe.test', help: 'The simulated DC is sim-dc1.<domain>; SRV records point to it.' },
      { name: 'answer_ip', label: 'DNS answer address', placeholder: 'auto = this probe', help: 'Every A query is answered with this address.' }],
-    { name: 'radius_secret', label: 'RADIUS shared secret', type: 'password', show: v => (v.services || []).includes('radius'), help: 'Use the same secret in the RADIUS test. Held in memory only, never saved.' },
-    [{ name: 'radius_user', label: 'Accept only user (blank = any)', show: v => (v.services || []).includes('radius') },
-     { name: 'radius_password', label: 'Password for that user', type: 'password', show: v => (v.services || []).includes('radius') }],
-    { name: 'vlan', label: 'VLAN to return on Access-Accept (optional)', placeholder: '120', show: v => (v.services || []).includes('radius') },
+    { name: 'radius_secret', label: 'Shared secret (RADIUS and TACACS+)', type: 'password', show: v => has(v, 'radius', 'tacacs'), help: 'Use the same secret in the RADIUS / TACACS+ test. Held in memory only, never saved.' },
+    [{ name: 'radius_user', label: 'Accept only user (blank = any)', show: v => has(v, 'radius', 'tacacs', 'sip'), help: 'Applies to RADIUS, TACACS+ logins and SIP registrations / calls.' },
+     { name: 'radius_password', label: 'Password for that user', type: 'password', show: v => has(v, 'radius', 'tacacs') }],
+    { name: 'vlan', label: 'VLAN to return on Access-Accept (optional)', placeholder: '120', show: v => has(v, 'radius') },
+    { name: 'snmp_community', label: 'SNMP community', type: 'password', show: v => has(v, 'snmp'), help: 'The agent answers only this community (like a real device). Held in memory only.' },
+    [{ name: 'dhcp_mode', label: 'DHCP answers', type: 'select', value: 'relay', options: [['relay', 'Relayed requests only (safe default)'], ['local', 'Also local broadcasts on one interface']], show: v => has(v, 'dhcp') },
+     { name: 'dhcp_interface', label: 'Interface for local answers', placeholder: 'eth1', show: v => has(v, 'dhcp') && v.dhcp_mode === 'local' }],
+    [{ name: 'dhcp_pool', label: 'Address pool', placeholder: 'auto: .200-.249 of the relay subnet', show: v => has(v, 'dhcp'), help: 'start-end, e.g. 10.20.0.100-10.20.0.150. Needed for local answers.' },
+     { name: 'dhcp_router', label: 'Router (option 3)', placeholder: 'auto: the relay address', show: v => has(v, 'dhcp') }],
+    [{ name: 'dhcp_option150', label: 'TFTP servers, option 150 (phones)', placeholder: '10.0.0.5', show: v => has(v, 'dhcp') },
+     { name: 'dhcp_option43', label: 'Option 43 (WLC addresses or 0x hex)', placeholder: '10.0.0.20 10.0.0.21', show: v => has(v, 'dhcp') }],
     { name: 'bind', label: 'Bind address', value: '0.0.0.0', help: '0.0.0.0 = all interfaces. Pick one interface to answer only on a test segment.' },
   ], async v => {
     target = v.agent;
@@ -779,11 +865,12 @@ VIEWS.simulator = el => {
     const L = s.listeners || [];
     const up = L.filter(x => x.ok).length;
     const hits = L.reduce((a, x) => a + x.hits, 0);
-    out.innerHTML = `<div class="card"><div class="tiles">${tile('Listening', `${up}<small>of ${L.length}</small>`)}${tile('Requests answered', hits)}${tile('Print jobs received', s.jobs_received)}${tile('Domain', `<span style="font-size:14px">${esc(s.domain)}</span>`)}</div>
+    out.innerHTML = `<div class="card"><div class="tiles">${tile('Listening', `${up}<small>of ${L.length}</small>`)}${tile('Requests answered', hits)}${Object.entries(s.counters || {}).map(([k, n]) => tile(k, n)).join('')}${tile('Domain', `<span style="font-size:14px">${esc(s.domain)}</span>`)}</div>
       <div class="muted" style="margin-bottom:8px">Running since ${fmtTime(s.started)} on ${esc(s.bind)}. DNS answers: ${esc(s.answer_ip)}. ${s.services.includes('radius') ? `RADIUS user: ${esc(s.radius.user)}${s.radius.vlan ? ', VLAN ' + esc(s.radius.vlan) : ''}.` : ''}</div>
       <div class="tablewrap"><table><tr><th>Service</th><th>Port</th><th>State</th><th class="num">Hits</th><th>Last client</th><th>Last seen</th></tr>
-      ${L.map(x => `<tr><td>${esc(x.service)}</td><td class="mono">${esc(x.proto)}/${x.port}${x.tls ? ' (TLS)' : ''}</td><td>${x.ok ? chip('pass').replace('PASS', 'LISTENING') : chip('fail').replace('FAIL', 'DOWN') + ` <span class="muted">${esc(x.error || '')}</span>`}</td>
+      ${L.map(x => `<tr><td>${esc(x.service)}</td><td class="mono">${esc(x.proto)}/${x.port}${x.tls ? ' (TLS)' : ''}${x.label ? ` <span class="muted">${esc(x.label)}</span>` : ''}</td><td>${x.ok ? chip('pass').replace('PASS', 'LISTENING') : chip('fail').replace('FAIL', 'DOWN') + ` <span class="muted">${esc(x.error || '')}</span>`}</td>
         <td class="num">${x.hits}</td><td class="mono">${esc(x.last_peer || '–')}</td><td class="muted">${x.last_ts ? ago(x.last_ts) : '–'}</td></tr>`).join('')}</table></div></div>
+      ${s.dhcp ? `<div class="card"><h3 style="margin-top:0">DHCP leases <span class="muted" style="font-weight:400">(${esc(s.dhcp.mode)})</span></h3>${s.dhcp.leases.length ? `<table><tr><th>Client MAC</th><th>Address</th><th class="num">Expires in</th></tr>${s.dhcp.leases.map(l => `<tr><td class="mono">${esc(l.mac)}</td><td class="mono">${esc(l.ip)}</td><td class="num">${l.expires_in} s</td></tr>`).join('')}</table>` : '<div class="muted">No leases.</div>'}</div>` : ''}
       <div class="card"><h3 style="margin-top:0">Requests received</h3>${(s.events || []).length ? `<div class="tablewrap" style="max-height:420px"><table><tr><th>Time</th><th>Port</th><th>Client</th><th>DSCP</th><th>What happened</th></tr>
       ${s.events.map(e => `<tr><td class="muted">${new Date(e.ts * 1000).toLocaleTimeString()}</td><td class="mono">${esc(e.listener || '')}</td><td class="mono">${esc(e.peer || '')}</td><td class="mono">${e.dscp == null ? '' : esc(DSCP_NAME[e.dscp] || e.dscp)}</td><td>${esc(e.detail)}</td></tr>`).join('')}</table></div>` : '<div class="muted">No requests yet.</div>'}
       <div class="help" style="margin-top:6px">DSCP is shown for UDP services: the marking each request arrived with.</div></div>`;
@@ -1106,6 +1193,10 @@ const METRICS = {
   'service/mtu': [['min_path_mtu', 'Path MTU', 'bytes']],
   'service/ports': [['open', 'Open ports', '']],
   'service/print': [['reachable', 'Printers reachable', '']],
+  'service/dhcp': [['offer_ms', 'Offer time', 'ms'], ['answered', 'Servers answering', '']],
+  'service/snmp': [['avg_ms', 'Response time', 'ms'], ['answered', 'Devices answering', '']],
+  'service/tacacs': [['avg_ms', 'Authentication time', 'ms']],
+  'service/sip': [['rtt_ms', 'SIP response time', 'ms'], ['mos', 'Voice MOS', ''], ['loss_pct', 'Media loss', '%'], ['jitter_ms', 'Media jitter', 'ms']],
 };
 const metricsFor = (kind, sub) => METRICS[kind === 'service' ? 'service/' + sub : kind] || [];
 const ago = t => { if (!t) return 'never'; const d = Date.now() / 1000 - t; return d < 60 ? Math.round(d) + 's ago' : d < 3600 ? Math.round(d / 60) + ' min ago' : d < 86400 ? (d / 3600).toFixed(1) + ' h ago' : (d / 86400).toFixed(1) + ' d ago'; };

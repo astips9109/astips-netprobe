@@ -26,8 +26,13 @@ A web portal for network administrators, built for Kali Linux. It works like iPe
   - **RADIUS / Cisco ISE:** PAP Access-Request, MAB (Call-Check) or Status-Server. Sends Message-Authenticator, verifies the shared secret from the response authenticator, and decodes reply attributes (VLAN, Filter-Id, Class, cisco-av-pair…).
   - **Printing:** JetDirect/PJL status, IPP Get-Printer-Attributes (model and state), LPD queue state.
   - **Active Directory / domain controllers:** SRV discovery, DC port matrix (DNS, Kerberos, RPC, LDAP, SMB, kpasswd, LDAPS, GC, ADWS, WinRM), LDAP rootDSE (naming context and functional levels), CLDAP over UDP 389, LDAPS/GC TLS handshake, DC NTP, and **clock skew** (Kerberos fails above 5 minutes).
+  - **DHCP:** asks DHCP servers directly as a relay agent (works across routed networks), or broadcasts a DISCOVER on a local interface to test the VLAN's `ip helper-address` path. Optionally completes the lease (REQUEST/ACK, then RELEASE). Decodes the options (router, DNS, option 150 TFTP for phones, option 43 Cisco WLC list…), checks required options are present and flags **multiple or rogue DHCP servers**.
+  - **Syslog:** sends test messages (RFC 5424 or 3164, any facility/severity, DSCP) over UDP, TCP or TLS with a unique search token; detects closed ports.
+  - **SNMP:** GET (system group or any OIDs) and WALK with v1/v2c, **SNMPv3 engine discovery without credentials** (proves the agent is reachable and identifies the vendor), and test traps or confirmed INFORMs to a trap receiver.
+  - **TACACS+:** ASCII or PAP login against ISE / any TACACS+ server, then shell authorization (returns e.g. `priv-lvl=15`). Tells a wrong shared key apart from rejected credentials.
+  - **SIP / voice:** OPTIONS ping, REGISTER, or a **full call with RTP media** (G.711, 20 ms packets, EF): MOS, loss, jitter, round trip, and the DSCP the media arrived with in each direction. Detects NAT, **SIP ALGs that rewrite SDP** and DSCP re-marking of signalling and media.
   - **TCP port checks:** lists and ranges.
-- **Service simulator.** Make a probe answer like the real services, so you can prove routing, ACLs, firewall rules, NAT and QoS end to end before the servers exist (or without touching production ones): DNS (A/SRV/NXDOMAIN, UDP and TCP), NTP (stratum 1), RADIUS/ISE (PAP, MAB, Status-Server, accounting, VLAN attributes, shared-secret check), printing (JetDirect/PJL, LPD, IPP), an Active Directory DC (SRV records, LDAP/CLDAP rootDSE, LDAPS/GC TLS, Kerberos/RPC/SMB/WinRM ports), HTTP/HTTPS and any extra TCP ports. It logs every request with the client address and the DSCP it arrived with. Start it from the portal (locally or on a remote agent) or with `--simulate`.
+- **Service simulator.** Make a probe answer like the real services, so you can prove routing, ACLs, firewall rules, NAT and QoS end to end before the servers exist (or without touching production ones): DNS (A/SRV/NXDOMAIN, UDP and TCP), NTP (stratum 1), RADIUS/ISE (PAP, MAB, Status-Server, accounting, VLAN attributes, shared-secret check), printing (JetDirect/PJL, LPD, IPP), an Active Directory DC (SRV records, LDAP/CLDAP rootDSE, LDAPS/GC TLS, Kerberos/RPC/SMB/WinRM ports), HTTP/HTTPS, DHCP (relayed requests only by default, with options 3/6/15/43/150), a syslog collector (UDP, TCP, TLS), an SNMP v1/v2c agent with a trap/inform receiver, TACACS+ (ASCII/PAP login, shell authorization, accounting), a SIP registrar that answers calls with an **RTP echo** (reflecting the DSCP each packet arrived with), and any extra TCP ports. It logs every request with the client address and the DSCP it arrived with. Start it from the portal (locally or on a remote agent) or with `--simulate`.
 - **Traceroute.** MTR-style multi-round tracing with ICMP, UDP or TCP SYN probes. Per-hop loss, best/avg/worst/stdev, reverse DNS, address classification and ECMP detection. Includes a **visual hop map**.
 - **Network map.** Merges every stored trace into one topology, so you can see shared routers and where paths diverge.
 - **PCAP analyzer.** Upload a capture (pcap, pcapng, gzip; Ethernet, VLAN/QinQ, Linux cooked, raw IP) or capture live on a probe with tcpdump. NetProbe breaks it down by application, conversation, host and DSCP, draws a **network map** of the hosts by hop distance (from IP TTLs, with routers inferred from shared MAC addresses), and lists **likely problems with evidence**: TCP retransmissions, unanswered or refused connections, zero windows, reduced MSS, DNS failures and latency, ICMP unreachables, duplicate IP addresses, unanswered ARP, cleartext protocols (Telnet, FTP, HTTP basic auth…), old TLS versions and voice/RTP not marked EF. Capture files are deleted after analysis; only the findings are kept.
@@ -46,6 +51,8 @@ It needs only Python 3 and Flask; every protocol is implemented with the standar
 | ![HTTP](docs/http.png) | ![Rules](docs/alert-rules.png) |
 | **Bandwidth: UDP flood over 8 ports** | **Service simulator** |
 | ![Flood](docs/bandwidth-flood.png) | ![Simulator](docs/simulator.png) |
+| **SIP call with RTP media test** | **DHCP through a relay** |
+| ![SIP](docs/sip-call.png) | ![DHCP](docs/dhcp.png) |
 | **PCAP analyzer** | **AI & integrations** |
 | ![PCAP](docs/pcap.png) | ![AI](docs/ai-integrations.png) |
 
@@ -86,6 +93,8 @@ Then browse to `http://<kali-ip>:8080`.
 | `--sim-radius-secret S` | RADIUS shared secret for the simulator (better: set `NETPROBE_SIM_SECRET`) |
 | `--sim-radius-user user:pass` / `--sim-vlan 120` | Only accept this RADIUS user; VLAN returned on Access-Accept |
 | `--sim-tcp 22,3389,8000-8010` | Extra TCP ports the simulator accepts |
+| `--sim-snmp-community C` | SNMP community the simulated agent answers (better: set `NETPROBE_SIM_SNMP_COMMUNITY`) |
+| `--sim-opt dhcp_KEY=VALUE` | DHCP simulator settings (repeatable): `dhcp_pool=10.9.0.100-10.9.0.150`, `dhcp_router`, `dhcp_dns`, `dhcp_option150=10.0.0.5`, `dhcp_option43=10.0.0.20` (WLC list) or `0x…` hex, `dhcp_mode=local` + `dhcp_interface=eth1` |
 | `--mcp-token T` | Enable the MCP endpoint with this token, 24+ chars (better: set `NETPROBE_MCP_TOKEN`, or generate one in the portal) |
 
 Run as root (or with `CAP_NET_RAW`) for native ICMP and parallel traceroute. Without root, ICMP and traceroute fall back to the system `ping` / `traceroute`.
@@ -101,7 +110,9 @@ Run as root (or with `CAP_NET_RAW`) for native ICMP and parallel traceroute. Wit
 3. **QoS / DSCP** uses the same listener. Open TCP and UDP on the port in any firewall along the path.
 4. To test against an existing iperf3 server, choose the **iperf3** engine (default port 5201).
 5. To **flood** a link: start the far end with a port range (`--listen 5210-5217`), then on the client choose UDP, *Maximum (flood the link)*, ports `5210-5217` and e.g. 8 streams. The *received* rate is the capacity the path delivered; loss is expected once the link is saturated. Run floods in a maintenance window.
-6. To test **services without the real servers**, run the simulator on the far end (`sudo NETPROBE_SIM_SECRET=<secret> netprobe --server-only --simulate all --sim-domain corp.example.com`, or **Service simulator** in its portal), then point the **Service tests** at the far end's address. Only run the simulator on test networks: it answers every DNS name and accepts RADIUS logins.
+6. To test **services without the real servers**, run the simulator on the far end (`sudo NETPROBE_SIM_SECRET=<secret> netprobe --server-only --simulate all --sim-domain corp.example.com`, or **Service simulator** in its portal), then point the **Service tests** at the far end's address. Only run the simulator on test networks: it answers every DNS name and accepts RADIUS logins. The shared secret (`NETPROBE_SIM_SECRET`) is used for both RADIUS and TACACS+.
+7. **DHCP through a relay:** on the far end, simulate DHCP (relayed-only is the default); on the near end's VLAN gateway, point `ip helper-address` at the far end; then run **Service tests → DHCP → Broadcast on a local interface** from a probe on that VLAN. Or test the server directly with **Ask DHCP server(s) directly**.
+8. **Voice path:** simulate SIP + RTP echo on the far end, then run **Service tests → SIP / Voice → Call + RTP media test**. You get MOS/loss/jitter and see whether EF and CS3 markings survive in each direction, and whether a SIP ALG rewrites the call setup.
 
 ## AI agents and the AI assistant
 
@@ -150,7 +161,10 @@ TCP and UDP tests use a small header (`NPRB` magic). UDP probes carry a sequence
 - Use `--auth` and `--cert/--key` on agents too; the agent token gives full test control of that probe.
 - RADIUS secrets and passwords are never stored in results: they are redacted.
 - The MCP token is stored only as a hash. Revoke it in **AI & integrations** to cut off every connected agent.
-- The simulator's RADIUS secret is held in memory only.
+- The simulator's RADIUS/TACACS+ secret and SNMP community are held in memory only and never logged.
+- The simulated DHCP server answers only relayed requests unless you name a local interface, so it cannot hand out addresses on its own segment by accident.
+- The simulated RTP echo answers only addresses that set up a SIP call.
+- DHCP tests and the DHCP simulator need root (ports 67/68).
 - Flood mode can congest production links: only run it in agreed maintenance windows.
 - Monitors must keep their parameters (including a RADIUS secret, if any) so they can run again. They live in the SQLite database, which is created with permissions 600. Use a dedicated test account and secret for RADIUS monitors.
 
