@@ -96,10 +96,13 @@ class PerfServer:
             threading.Thread(target=self._tcp_loop, args=(ts,), daemon=True).start()
         if self.proto in ("udp", "both"):
             us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            us.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             us.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
             us.setsockopt(socket.IPPROTO_IP, IP_RECVTOS, 1)
-            us.bind((self.bind, self.port))
+            try:
+                us.bind((self.bind, self.port))
+            except OSError:
+                self.stop()
+                raise
             us.settimeout(1.0)
             self._socks.append(us)
             threading.Thread(target=self._udp_loop, args=(us,), daemon=True).start()
@@ -316,129 +319,266 @@ def _tcp_stream(host, port, mode, duration, dscp, counter, idx, results, stop, w
         s.close()
 
 
+MAX_DURATION = 3600
+MAX_STREAMS = 128
+MAX_PORTS = 64
+
+
+def port_list(ports, port=DEFAULT_PORT):
+    """'5210' / '5210-5217' / '5210,5212' -> [ports] (one stream per port, round-robin)."""
+    from .services import parse_ports
+    out = parse_ports(ports) if str(ports or "").strip() else []
+    return out[:MAX_PORTS] or [int(port)]
+
+
 def run_tcp_client(job, host, port=DEFAULT_PORT, duration=10, streams=1, direction="upload",
-                   dscp=0, window=0, **_):
+                   dscp=0, window=0, ports="", **_):
     host = socket.gethostbyname(host)
-    port, duration, streams = int(port), max(1, int(duration)), max(1, min(int(streams), 32))
-    mode = "U" if direction == "upload" else "D"
+    plist = port_list(ports, port)
+    duration = max(1, min(int(duration), MAX_DURATION))
+    streams = max(1, min(int(streams), MAX_STREAMS))
+    if direction == "bidir":
+        streams = max(2, streams + streams % 2)
+    modes = ["U" if (direction == "upload" or (direction == "bidir" and i % 2 == 0)) else "D"
+             for i in range(streams)]
     counter, results = [0] * streams, [None] * streams
     stop = job.cancel
-    job.log("TCP %s to %s:%d  %ds  %d stream(s)  DSCP %s" % (direction, host, port, duration,
-                                                             streams, dscp))
+    job.log("TCP %s to %s port(s) %s  %ds  %d stream(s)  DSCP %s" % (
+        direction, host, _plist_txt(plist), duration, streams, dscp))
     threads = [threading.Thread(target=_tcp_stream, daemon=True,
-                                args=(host, port, mode, duration, int(dscp), counter, i,
-                                      results, stop, window)) for i in range(streams)]
+                                args=(host, plist[i % len(plist)], modes[i], duration, int(dscp),
+                                      counter, i, results, stop, window)) for i in range(streams)]
+    for t in threads:
+        t.start()
+    intervals, t0, last = [], time.time(), time.time()
+    prev = {"U": 0, "D": 0}
+    while any(t.is_alive() for t in threads):
+        time.sleep(0.25)
+        now = time.time()
+        if now - last >= 1.0 or not any(t.is_alive() for t in threads):
+            tot = {m: sum(c for c, mm in zip(counter, modes) if mm == m) for m in "UD"}
+            rate = {m: (tot[m] - prev[m]) * 8 / max(now - last, 1e-6) / 1e6 for m in "UD"}
+            iv = {"t": round(now - t0, 2), "mbps": round(rate["U"] + rate["D"], 2)}
+            if direction == "bidir":
+                iv.update(up=round(rate["U"], 2), down=round(rate["D"], 2))
+            intervals.append(iv)
+            job.progress = {"intervals": intervals, "pct": min(100, (now - t0) / duration * 100)}
+            prev, last = tot, now
+    for i, r in enumerate(results):
+        if r:
+            r.update(port=plist[i % len(plist)], dir="upload" if modes[i] == "U" else "download")
+    errs = [r for r in results if r and "error" in r]
+    ok = [r for r in results if r and "error" not in r]
+    if not ok:
+        raise RuntimeError("all streams failed: %s" % (errs[0]["error"] if errs else "unknown"))
+
+    def goodput(rs):
+        rs = [r for r in rs if r]
+        secs = max([r["seconds"] for r in rs] or [0]) or duration
+        return round(sum(r["received"] for r in rs) * 8 / secs / 1e6, 2) if rs else None
+    vals = [i["mbps"] for i in intervals if i["mbps"] > 0] or [0]
+    summary = {"protocol": "TCP", "direction": direction, "mbps": goodput(ok),
+               "bytes": sum(r["received"] for r in ok), "seconds": max(r["seconds"] for r in ok),
+               "streams": streams, "ports": _plist_txt(plist), "dscp": int(dscp),
+               "min_mbps": min(vals), "max_mbps": max(vals),
+               "retransmits": sum(r.get("total_retrans", 0) for r in ok),
+               "rtt_ms": round(sum(r.get("rtt_ms", 0) for r in ok) / len(ok), 2),
+               "connect_ms": round(sum(r["connect_ms"] for r in ok) / len(ok), 2),
+               "failed_streams": len(errs)}
+    if direction == "bidir":
+        summary["upload_mbps"] = goodput([r for r in ok if r["dir"] == "upload"])
+        summary["download_mbps"] = goodput([r for r in ok if r["dir"] == "download"])
+    job.log("Result %.2f Mbit/s, %d retransmits%s" % (
+        summary["mbps"], summary["retransmits"],
+        "  (up %s / down %s)" % (summary["upload_mbps"], summary["download_mbps"])
+        if direction == "bidir" else ""))
+    for e in errs:
+        job.log("stream %d (port %s) failed: %s" % (e["stream"], e.get("port"), e["error"]))
+    return ("warn" if errs else "pass"), summary, {"intervals": intervals, "streams": results}
+
+
+def _plist_txt(plist):
+    if len(plist) > 2 and plist == list(range(plist[0], plist[-1] + 1)):
+        return "%d-%d" % (plist[0], plist[-1])
+    return ",".join(map(str, plist))
+
+
+def udp_handshake(host, port, tries=3, timeout=1.0):
+    """Confirm a NetProbe listener answers on host:port/udp before sending any load."""
+    tid = int.from_bytes(os.urandom(4), "big")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        for i in range(tries):
+            s.sendto(UDP_HDR.pack(MAGIC, T_ECHO, tid, i, time.time()), (host, port))
+            try:
+                while True:
+                    data, _ = s.recvfrom(2048)
+                    if len(data) >= UDP_HDR.size:
+                        m, typ, rtid, _q, _t = UDP_HDR.unpack_from(data)
+                        if m == MAGIC and typ == T_ECHO_REPLY and rtid == tid:
+                            return True
+            except socket.timeout:
+                continue
+            except OSError:
+                return False
+    return False
+
+
+def _udp_stream(host, port, duration, bps, length, dscp, counter, idx, results, stop):
+    """One UDP sender. bps == 0 -> unpaced: as fast as the host and NIC allow (flood)."""
+    tid = int.from_bytes(os.urandom(4), "big")
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+        set_tos(s, dscp)
+        pad = os.urandom(length - UDP_HDR.size)
+        dst = (host, port)
+        seq, t0 = 0, time.time()
+        end = t0 + duration
+        pack = UDP_HDR.pack
+        if bps <= 0:
+            while not stop.is_set():
+                if time.time() >= end:
+                    break
+                for _ in range(64):
+                    try:
+                        s.sendto(pack(MAGIC, T_DATA, tid, seq, time.time()) + pad, dst)
+                        seq += 1
+                    except OSError:  # ENOBUFS: the NIC queue is full - that is the line rate
+                        time.sleep(0.0002)
+                        break
+                counter[idx] = seq * length
+        else:
+            gap = length * 8 / bps
+            owed, tick = 0.0, t0
+            while not stop.is_set():
+                now = time.time()
+                if now >= end:
+                    break
+                owed = min(owed + (now - tick) / gap, max(64.0, 0.02 / gap))  # cap catch-up ~20ms
+                tick = now
+                while owed >= 1:
+                    try:
+                        s.sendto(pack(MAGIC, T_DATA, tid, seq, time.time()) + pad, dst)
+                        seq += 1
+                    except OSError:
+                        break
+                    owed -= 1
+                counter[idx] = seq * length
+                time.sleep(min(gap, 0.001))
+        sent_secs = max(time.time() - t0, 1e-6)
+        time.sleep(0.2)  # let the last datagrams land before asking for the report
+        s.settimeout(0.5)
+        report = None
+        for _ in range(12):
+            s.sendto(pack(MAGIC, T_FIN, tid, seq, time.time()), dst)
+            try:
+                data, _ = s.recvfrom(65535)
+                m, typ, rtid, _s, _t = UDP_HDR.unpack_from(data)
+                if m == MAGIC and typ == T_REPORT and rtid == tid:
+                    report = json.loads(data[UDP_HDR.size:])
+                    break
+            except (socket.timeout, ValueError, struct.error):
+                continue
+        results[idx] = {"stream": idx + 1, "port": port, "sent_packets": seq,
+                        "sent_mbps": round(seq * length * 8 / sent_secs / 1e6, 2),
+                        "report": report}
+        if not report:
+            results[idx]["error"] = "no report from the server"
+    except OSError as e:
+        results[idx] = {"stream": idx + 1, "port": port, "error": str(e)}
+    finally:
+        s.close()
+
+
+def run_udp_client(job, host, port=DEFAULT_PORT, duration=10, bandwidth_mbps=10, length=1400,
+                   dscp=0, streams=1, ports="", rate_mode="target", **_):
+    host = socket.gethostbyname(host)
+    plist = port_list(ports, port)
+    duration = max(1, min(int(duration), MAX_DURATION))
+    streams = max(1, min(int(streams), MAX_STREAMS))
+    length = max(UDP_HDR.size, min(int(length), 65000))
+    flood = rate_mode == "flood" or float(bandwidth_mbps or 0) <= 0
+    total_bps = 0 if flood else float(bandwidth_mbps) * 1e6
+    for p in plist:  # safety + clear error: only ever load a cooperating NetProbe listener
+        if not udp_handshake(host, p):
+            raise RuntimeError("no NetProbe listener answered on %s:%d/udp - start the server role "
+                               "(or 'netprobe --server-only --listen %d') on the far end and allow "
+                               "UDP %d through firewalls" % (host, p, p, p))
+    job.log("UDP to %s port(s) %s  %ds  %s  %d stream(s)  %dB datagrams  DSCP %s" % (
+        host, _plist_txt(plist), duration,
+        "FLOOD (max rate)" if flood else "target %.1f Mbit/s" % (total_bps / 1e6),
+        streams, length, dscp))
+    counter, results = [0] * streams, [None] * streams
+    threads = [threading.Thread(target=_udp_stream, daemon=True,
+                                args=(host, plist[i % len(plist)], duration, total_bps / streams,
+                                      length, int(dscp), counter, i, results, job.cancel))
+               for i in range(streams)]
     for t in threads:
         t.start()
     intervals, t0, last, prev = [], time.time(), time.time(), 0
     while any(t.is_alive() for t in threads):
         time.sleep(0.25)
         now = time.time()
-        if now - last >= 1.0 or not any(t.is_alive() for t in threads):
+        if now - last >= 1.0 and now - t0 <= duration + 0.5:
             tot = sum(counter)
-            mbps = (tot - prev) * 8 / (now - last) / 1e6
-            intervals.append({"t": round(now - t0, 2), "mbps": round(mbps, 2)})
+            intervals.append({"t": round(now - t0, 2),
+                              "mbps": round((tot - prev) * 8 / (now - last) / 1e6, 2)})
             job.progress = {"intervals": intervals, "pct": min(100, (now - t0) / duration * 100)}
             prev, last = tot, now
-    errs = [r for r in results if r and "error" in r]
-    ok = [r for r in results if r and "error" not in r]
-    if not ok:
-        raise RuntimeError("all streams failed: %s" % (errs[0]["error"] if errs else "unknown"))
-    rx = sum(r["received"] for r in ok)
-    secs = max(r["seconds"] for r in ok) or duration
+    reps = [r["report"] for r in results if r and r.get("report")]
+    sent = sum(r.get("sent_packets", 0) for r in results if r)
+    summary = {"protocol": "UDP", "direction": "upload", "dscp": int(dscp), "length": length,
+               "rate_mode": "flood" if flood else "target",
+               "target_mbps": None if flood else round(total_bps / 1e6, 3),
+               "streams": streams, "ports": _plist_txt(plist), "sent_packets": sent,
+               "sent_mbps": round(sum(r.get("sent_mbps", 0) for r in results if r), 2)}
     vals = [i["mbps"] for i in intervals if i["mbps"] > 0] or [0]
-    summary = {"protocol": "TCP", "direction": direction, "mbps": round(rx * 8 / secs / 1e6, 2),
-               "bytes": rx, "seconds": secs, "streams": streams, "dscp": int(dscp),
-               "min_mbps": min(vals), "max_mbps": max(vals),
-               "retransmits": sum(r.get("total_retrans", 0) for r in ok),
-               "rtt_ms": round(sum(r.get("rtt_ms", 0) for r in ok) / len(ok), 2),
-               "connect_ms": round(sum(r["connect_ms"] for r in ok) / len(ok), 2),
-               "failed_streams": len(errs)}
-    job.log("Result %.2f Mbit/s, %d retransmits" % (summary["mbps"], summary["retransmits"]))
-    return ("warn" if errs else "pass"), summary, {"intervals": intervals, "streams": results}
-
-
-def run_udp_client(job, host, port=DEFAULT_PORT, duration=10, bandwidth_mbps=10, length=1400,
-                   dscp=0, **_):
-    host = socket.gethostbyname(host)
-    port, duration = int(port), max(1, int(duration))
-    length = max(UDP_HDR.size, min(int(length), 65000))
-    bps = float(bandwidth_mbps) * 1e6
-    tid = int.from_bytes(os.urandom(4), "big")
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
-    set_tos(s, dscp)
-    pad = os.urandom(length - UDP_HDR.size)
-    gap = length * 8 / bps
-    job.log("UDP to %s:%d  %ds  target %.1f Mbit/s  %dB datagrams  DSCP %s" %
-            (host, port, duration, bandwidth_mbps, length, dscp))
-    seq, t0 = 0, time.time()
-    end, last, prev_seq, intervals = t0 + duration, t0, 0, []
-    owed = 0.0  # packets due; paced in small bursts with real sleeps (no GIL-hogging spin)
-    tick = t0
-    while not job.cancel.is_set():
-        now = time.time()
-        if now >= end:
-            break
-        owed = min(owed + (now - tick) / gap, max(64.0, 0.02 / gap))  # cap catch-up at ~20ms
-        tick = now
-        while owed >= 1:
-            try:
-                s.sendto(UDP_HDR.pack(MAGIC, T_DATA, tid, seq, time.time()) + pad, (host, port))
-                seq += 1
-            except OSError:
-                break
-            owed -= 1
-        time.sleep(min(gap, 0.001))
-        if now - last >= 1.0:
-            intervals.append({"t": round(now - t0, 2),
-                              "mbps": round((seq - prev_seq) * length * 8 / (now - last) / 1e6, 2)})
-            job.progress = {"intervals": intervals, "pct": (now - t0) / duration * 100}
-            prev_seq, last = seq, now
-    sent_secs = time.time() - t0
-    s.settimeout(0.5)
-    report = None
-    for _ in range(12):
-        s.sendto(UDP_HDR.pack(MAGIC, T_FIN, tid, seq, time.time()), (host, port))
-        try:
-            data, _ = s.recvfrom(65535)
-            m, typ, rtid, _s, _t = UDP_HDR.unpack_from(data)
-            if m == MAGIC and typ == T_REPORT and rtid == tid:
-                report = json.loads(data[UDP_HDR.size:])
-                break
-        except (socket.timeout, ValueError, struct.error):
-            continue
-    s.close()
-    summary = {"protocol": "UDP", "direction": "upload", "dscp": int(dscp),
-               "target_mbps": float(bandwidth_mbps), "sent_packets": seq,
-               "sent_mbps": round(seq * length * 8 / sent_secs / 1e6, 2), "length": length}
-    if not report:
-        summary.update(mbps=0, loss_pct=100.0, error="no report from server (is NetProbe "
-                       "server running on %s:%d/udp, and is UDP allowed?)" % (host, port))
+    summary.update(min_mbps=min(vals), max_mbps=max(vals))
+    if not reps:
+        summary.update(mbps=0, loss_pct=100.0, error="no report from the server (is NetProbe "
+                       "listening on %s, and is UDP allowed?)" % _plist_txt(plist))
         job.log(summary["error"])
-        return "fail", summary, {"intervals": intervals}
-    summary.update(mbps=report["mbps"], loss_pct=report["loss_pct"], lost=report["lost"],
-                   received=report["received"], jitter_ms=report["jitter_ms"],
-                   out_of_order=report["out_of_order"], dscp_seen=report.get("dscp_seen"))
-    job.log("Receiver %.2f Mbit/s  loss %.2f%%  jitter %.3f ms" %
-            (report["mbps"], report["loss_pct"], report["jitter_ms"]))
-    status = "pass" if report["loss_pct"] < 1 else ("warn" if report["loss_pct"] < 5 else "fail")
-    return status, summary, {"intervals": intervals, "server_report": report}
+        return "fail", summary, {"intervals": intervals, "streams": results}
+    rx = sum(r["received"] for r in reps)
+    lost = sum(r["lost"] for r in reps)
+    seen = {}
+    for r in reps:
+        for k, v in (r.get("dscp_seen") or {}).items():
+            seen[k] = seen.get(k, 0) + v
+    summary.update(mbps=round(sum(r["mbps"] for r in reps), 2), received=rx, lost=lost,
+                   loss_pct=round(100.0 * lost / max(sent, 1), 3),
+                   jitter_ms=max(r["jitter_ms"] for r in reps),
+                   out_of_order=sum(r["out_of_order"] for r in reps), dscp_seen=seen,
+                   failed_streams=len([r for r in results if not r or "error" in r]))
+    job.log("Receiver %.2f Mbit/s  loss %.2f%%  jitter %.3f ms  (sent %.2f Mbit/s)" % (
+        summary["mbps"], summary["loss_pct"], summary["jitter_ms"], summary["sent_mbps"]))
+    if flood:
+        # Loss is the point of a flood: the receive rate is the bandwidth the path can carry.
+        summary["note"] = ("Flood mode: the receive rate (%.2f Mbit/s) is the capacity the path "
+                           "delivered; loss is expected once the link is saturated." % summary["mbps"])
+        status = "warn" if summary["failed_streams"] else "pass"
+    else:
+        status = "pass" if summary["loss_pct"] < 1 else ("warn" if summary["loss_pct"] < 5 else "fail")
+    return status, summary, {"intervals": intervals, "streams": results}
 
 
 def run_iperf3_client(job, host, port=5201, duration=10, streams=1, direction="upload",
-                      protocol="tcp", bandwidth_mbps=10, length=0, dscp=0, **_):
+                      protocol="tcp", bandwidth_mbps=10, length=0, dscp=0, rate_mode="target", **_):
     exe = shutil.which("iperf3")
     if not exe:
         raise RuntimeError("iperf3 binary not installed (apt install iperf3)")
-    cmd = [exe, "-c", str(host), "-p", str(int(port)), "-t", str(int(duration)),
-           "-P", str(int(streams)), "-J"]
+    cmd = [exe, "-c", str(host), "-p", str(int(port)), "-t", str(max(1, min(int(duration), MAX_DURATION))),
+           "-P", str(max(1, min(int(streams), MAX_STREAMS))), "-J"]
     if protocol == "udp":
-        cmd += ["-u", "-b", "%sM" % float(bandwidth_mbps)]
+        flood = rate_mode == "flood" or float(bandwidth_mbps or 0) <= 0
+        cmd += ["-u", "-b", "0" if flood else "%sM" % float(bandwidth_mbps)]
     if int(length or 0):
         cmd += ["-l", str(int(length))]
     if direction == "download":
         cmd.append("-R")
+    elif direction == "bidir":
+        cmd.append("--bidir")
     if int(dscp):
         cmd += ["-S", str(dscp_to_tos(dscp))]
     job.log(" ".join(cmd))

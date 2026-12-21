@@ -924,6 +924,8 @@ def test_ad(job, domain="", dcs="", dns_server="", **_):
         try:
             dse = ldap_rootdse(dc_ip)
             ms = dse.pop("_ms")
+            if not dse:
+                raise ValueError("rootDSE query returned no attributes")
             for k in ("domainFunctionality", "forestFunctionality", "domainControllerFunctionality"):
                 if k in dse:
                     dse[k] = "%s (%s)" % (dse[k], FUNC_LEVELS.get(dse[k], "?"))

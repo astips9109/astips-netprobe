@@ -57,10 +57,12 @@ function fieldHtml(f) {
     }).join('')}</select>`;
   } else if (f.type === 'textarea') {
     input = `<textarea id="${id}" name="${f.name}" placeholder="${esc(f.placeholder || '')}">${esc(val)}</textarea>`;
+  } else if (f.type === 'note') {
+    return `<div class="field" data-f="${f.name}">${f.html}</div>`;
   } else if (f.type === 'checkbox') {
     return `<div class="field" data-f="${f.name}"><label class="inline"><input type="checkbox" name="${f.name}" ${val ? 'checked' : ''}> ${esc(f.label)}</label>${f.help ? `<div class="help">${esc(f.help)}</div>` : ''}</div>`;
   } else if (f.type === 'multi') {
-    input = `<div class="checks">${f.options.map(([v, l]) => `<label><input type="checkbox" name="${f.name}" value="${esc(v)}" ${(val || []).includes(Number(v)) ? 'checked' : ''}>${esc(l)}</label>`).join('')}</div>`;
+    input = `<div class="checks">${f.options.map(([v, l]) => `<label><input type="checkbox" name="${f.name}" value="${esc(v)}" ${(val || []).map(String).includes(String(v)) ? 'checked' : ''}>${esc(l)}</label>`).join('')}</div>`;
   } else {
     input = `<input id="${id}" name="${f.name}" type="${f.type === 'password' ? 'password' : f.type === 'number' ? 'number' : 'text'}" value="${esc(val)}" placeholder="${esc(f.placeholder || '')}" ${f.step ? `step="${f.step}"` : ''} ${f.required ? 'required' : ''} autocomplete="off">`;
   }
@@ -75,7 +77,7 @@ function buildForm(el, fields, onSubmit, submitLabel = 'Run test') {
   const values = () => {
     const v = {};
     for (const f of flat) {
-      if (f.type === 'multi') { v[f.name] = $$(`[name="${f.name}"]:checked`, form).map(x => Number(x.value)); continue; }
+      if (f.type === 'multi') { v[f.name] = $$(`[name="${f.name}"]:checked`, form).map(x => f.strings ? x.value : Number(x.value)); continue; }
       const i = form.elements[f.name];
       if (!i) continue;
       v[f.name] = f.type === 'checkbox' ? i.checked : f.type === 'number' ? Number(i.value) : i.value.trim();
@@ -353,23 +355,33 @@ function renderResult(kind, sub, s, d, el) {
 function renderPerf(el, j, live) {
   const s = j.summary || {}, d = live ? j.progress : (j.data || {});
   const iv = d.intervals || [];
+  const bidir = s.direction === 'bidir' || iv.some(p => p.up !== undefined);
   let html = '';
   if (!live) {
-    html += `<div class="tiles">${tile('Throughput', fmt(s.mbps), 'Mbit/s')}${tile('Min / max interval', `${fmt(s.min_mbps)} / ${fmt(s.max_mbps)}`, 'Mbit/s')}`;
-    if (s.protocol === 'UDP') html += tile('Loss', fmt(s.loss_pct, 3), '%') + tile('Jitter', fmt(s.jitter_ms, 3), 'ms') + tile('Out of order', fmt(s.out_of_order)) + tile('Sent rate', fmt(s.sent_mbps), 'Mbit/s');
-    else html += tile('Retransmits', fmt(s.retransmits)) + (s.rtt_ms !== undefined ? tile('TCP RTT', fmt(s.rtt_ms, 3), 'ms') : '') + tile('Streams', fmt(s.streams));
+    html += `<div class="tiles">${tile(s.protocol === 'UDP' ? 'Received rate' : 'Throughput', fmt(s.mbps), 'Mbit/s')}`;
+    if (bidir) html += tile('Upload', fmt(s.upload_mbps), 'Mbit/s') + tile('Download', fmt(s.download_mbps), 'Mbit/s');
+    html += tile('Min / max interval', `${fmt(s.min_mbps)} / ${fmt(s.max_mbps)}`, 'Mbit/s');
+    if (s.protocol === 'UDP') html += tile('Sent rate', fmt(s.sent_mbps), 'Mbit/s') + tile('Loss', fmt(s.loss_pct, 3), '%') + tile('Jitter', fmt(s.jitter_ms, 3), 'ms') + tile('Out of order', fmt(s.out_of_order));
+    else html += tile('Retransmits', fmt(s.retransmits)) + (s.rtt_ms !== undefined ? tile('TCP RTT', fmt(s.rtt_ms, 3), 'ms') : '');
+    html += tile('Streams', fmt(s.streams)) + (s.ports ? tile('Ports', `<span style="font-size:15px">${esc(s.ports)}</span>`) : '');
     html += tile('DSCP', `${s.dscp ?? 0}`, DSCP_NAME[String(s.dscp ?? 0)] || '') + '</div>';
+    if (s.rate_mode === 'flood') html += `<div class="hint">${esc(s.note || 'Flood mode: the received rate is the capacity the path delivered.')}</div>`;
     if (s.error) html += `<div class="hint">${esc(s.error)}</div>`;
     if (s.dscp_seen) html += `<div class="muted">DSCP observed at receiver: ${Object.entries(s.dscp_seen).map(([k, v]) => `<b>${esc(k)}</b> (${v} pkts)`).join(', ')}</div>`;
   }
-  html += `<div class="chart-title">Throughput per interval (Mbit/s)</div><div data-c></div>`;
-  if (!live && (d.streams || []).some(Boolean)) {
-    html += `<h3>Streams</h3><div class="tablewrap"><table><tr><th>#</th><th class="num">Mbit/s</th><th class="num">Bytes rx</th><th class="num">Connect ms</th><th class="num">RTT ms</th><th class="num">cwnd</th><th class="num">Retrans</th><th>Error</th></tr>
-      ${d.streams.filter(Boolean).map(x => `<tr><td>${x.stream}</td><td class="num">${fmt(x.mbps)}</td><td class="num">${fmt(x.received)}</td><td class="num">${fmt(x.connect_ms)}</td><td class="num">${fmt(x.rtt_ms, 3)}</td><td class="num">${fmt(x.snd_cwnd)}</td><td class="num">${fmt(x.total_retrans)}</td><td>${esc(x.error || '')}</td></tr>`).join('')}</table></div>`;
+  html += `<div class="chart-title">${s.protocol === 'UDP' || (live && !iv.length) ? 'Send rate' : 'Throughput'} per interval (Mbit/s)</div>${bidir ? '<div class="legend"><span><i style="background:var(--s1)"></i>Upload</span><span><i style="background:var(--s2)"></i>Download</span></div>' : ''}<div data-c></div>`;
+  const st = (d.streams || []).filter(Boolean);
+  if (!live && st.length) {
+    if (s.protocol === 'UDP') html += `<h3>Streams</h3><div class="tablewrap"><table><tr><th>#</th><th>Port</th><th class="num">Sent Mbit/s</th><th class="num">Received Mbit/s</th><th class="num">Loss %</th><th class="num">Jitter ms</th><th>Error</th></tr>
+      ${st.map(x => `<tr><td>${x.stream}</td><td class="mono">${x.port ?? ''}</td><td class="num">${fmt(x.sent_mbps)}</td><td class="num">${fmt(x.report?.mbps)}</td><td class="num">${fmt(x.report?.loss_pct, 3)}</td><td class="num">${fmt(x.report?.jitter_ms, 3)}</td><td>${esc(x.error || '')}</td></tr>`).join('')}</table></div>`;
+    else html += `<h3>Streams</h3><div class="tablewrap"><table><tr><th>#</th><th>Port</th><th>Direction</th><th class="num">Mbit/s</th><th class="num">Bytes rx</th><th class="num">Connect ms</th><th class="num">RTT ms</th><th class="num">cwnd</th><th class="num">Retrans</th><th>Error</th></tr>
+      ${st.map(x => `<tr><td>${x.stream}</td><td class="mono">${x.port ?? ''}</td><td>${esc(x.dir || '')}</td><td class="num">${fmt(x.mbps)}</td><td class="num">${fmt(x.received)}</td><td class="num">${fmt(x.connect_ms)}</td><td class="num">${fmt(x.rtt_ms, 3)}</td><td class="num">${fmt(x.snd_cwnd)}</td><td class="num">${fmt(x.total_retrans)}</td><td>${esc(x.error || '')}</td></tr>`).join('')}</table></div>`;
   }
   el.innerHTML = html;
-  lineChart($('[data-c]', el), [{ name: 'Mbit/s', color: 'var(--s1)', points: iv.map(p => ({ x: p.t, y: p.mbps })) }],
-    { unit: 'Mbit/s', xFmt: n => n.toFixed(0) + 's', xTip: n => `t = ${n.toFixed(1)} s`, height: 200 });
+  const series = bidir
+    ? [{ name: 'Upload', color: 'var(--s1)', points: iv.map(p => ({ x: p.t, y: p.up ?? 0 })) }, { name: 'Download', color: 'var(--s2)', points: iv.map(p => ({ x: p.t, y: p.down ?? 0 })) }]
+    : [{ name: 'Mbit/s', color: 'var(--s1)', points: iv.map(p => ({ x: p.t, y: p.mbps })) }];
+  lineChart($('[data-c]', el), series, { unit: 'Mbit/s', xFmt: n => n.toFixed(0) + 's', xTip: n => `t = ${n.toFixed(1)} s`, height: 200 });
 }
 
 function renderQos(el, j, live) {
@@ -580,7 +592,7 @@ addEventListener('keydown', e => { if (e.key === 'Escape') $('#modal').hidden = 
 // ---- Throughput
 let serverPoll = null;
 VIEWS.perf = el => {
-  el.innerHTML = `<h1>Throughput test</h1><p class="sub">iPerf-style TCP/UDP testing. Run one NetProbe as <b>server</b> (listener) and another as <b>client</b>, or use the iperf3 engine against any iperf3 server.</p>
+  el.innerHTML = `<h1>Bandwidth test</h1><p class="sub">iPerf-style TCP/UDP bandwidth testing: target rates, or flood mode to saturate a link; many parallel streams across a range of ports; upload, download or both at once. Run one NetProbe as <b>server</b> (listener) and another as <b>client</b>, or use the iperf3 engine against any iperf3 server.</p>
     <div class="seg" id="roleSeg"><button data-role="client" class="active">Client</button><button data-role="server">Server</button></div><div id="roleBody"></div>`;
   const setRole = role => {
     $$('#roleSeg button').forEach(b => b.classList.toggle('active', b.dataset.role === role));
@@ -592,34 +604,43 @@ VIEWS.perf = el => {
 };
 function perfClient(el) {
   el.innerHTML = `<div class="grid2"><div class="card" data-form></div><div data-out><div class="card empty">Configure a test and press Run.</div></div></div>`;
+  const dp = String(INFO.default_port || 5210);
   const fields = [
     { name: 'engine', label: 'Engine', type: 'select', value: 'native', options: [['native', 'NetProbe (remote NetProbe server)'], ['iperf3', 'iperf3 (any iperf3 -s server)']] },
     { name: 'host', label: 'Server address', placeholder: '10.0.0.10 or host.example.com', required: true },
-    [{ name: 'port', label: 'Port', type: 'number', value: INFO.default_port || 5210 }, { name: 'protocol', label: 'Protocol', type: 'select', options: [['tcp', 'TCP'], ['udp', 'UDP']] }],
-    [{ name: 'direction', label: 'Direction', type: 'select', options: [['upload', 'Upload (client → server)'], ['download', 'Download (server → client)']], show: v => !(v.engine === 'native' && v.protocol === 'udp') },
-     { name: 'duration', label: 'Duration (s)', type: 'number', value: 10 }],
-    [{ name: 'streams', label: 'Parallel streams', type: 'number', value: 1, show: v => v.protocol === 'tcp' || v.engine === 'iperf3' },
-     { name: 'bandwidth_mbps', label: 'UDP target bandwidth (Mbit/s)', type: 'number', value: 10, step: 'any', show: v => v.protocol === 'udp' }],
-    [{ name: 'length', label: 'UDP datagram size (bytes)', type: 'number', value: 1400, show: v => v.protocol === 'udp' },
-     { name: 'window', label: 'Socket buffer (bytes, 0 = auto)', type: 'number', value: 0, show: v => v.protocol === 'tcp' && v.engine === 'native' }],
+    [{ name: 'ports', label: 'Port(s)', value: dp, help: 'One port, or a range such as 5210-5217: streams are spread across the ports (start the server with the same range).' },
+     { name: 'protocol', label: 'Protocol', type: 'select', options: [['tcp', 'TCP'], ['udp', 'UDP']] }],
+    [{ name: 'direction', label: 'Direction', type: 'select', options: [['upload', 'Upload (client → server)'], ['download', 'Download (server → client)'], ['bidir', 'Both directions at once']], show: v => !(v.engine === 'native' && v.protocol === 'udp') },
+     { name: 'duration', label: 'Duration (s, max 3600)', type: 'number', value: 10 }],
+    [{ name: 'rate_mode', label: 'UDP rate', type: 'select', value: 'target', options: [['target', 'Target bandwidth'], ['flood', 'Maximum (flood the link)']], show: v => v.protocol === 'udp' },
+     { name: 'bandwidth_mbps', label: 'Target bandwidth, all streams (Mbit/s)', type: 'number', value: 100, step: 'any', show: v => v.protocol === 'udp' && v.rate_mode !== 'flood' }],
+    { name: 'flood_note', label: '', type: 'note', show: v => v.protocol === 'udp' && v.rate_mode === 'flood',
+      html: '<div class="hint"><b>Flood mode</b> sends as fast as this probe and its NIC allow, to saturate the path and find its real capacity. It only ever sends to a NetProbe listener, which must answer first. Run it in a maintenance window: it will congest the links it crosses.</div>' },
+    [{ name: 'streams', label: 'Parallel streams (max 128)', type: 'number', value: 1 },
+     { name: 'length', label: 'UDP datagram size (bytes)', type: 'number', value: 1400, show: v => v.protocol === 'udp' }],
+    { name: 'window', label: 'Socket buffer (bytes, 0 = auto)', type: 'number', value: 0, show: v => v.protocol === 'tcp' && v.engine === 'native' },
     { name: 'dscp', label: 'DSCP marking (QoS tag on test traffic)', type: 'select', value: '0', options: DSCP },
   ];
   testForm($('[data-form]', el), 'perf', fields, $('[data-out]', el), renderPerf, v => {
-    if (v.engine === 'iperf3' && v.port === (INFO.default_port || 5210)) v.port = 5201;
+    const first = parseInt(String(v.ports).split(/[-,\s]/)[0], 10) || Number(dp);
+    v.port = v.engine === 'iperf3' && first === Number(dp) ? 5201 : first;
+    if (v.engine === 'iperf3') delete v.ports;
     if (v.engine === 'native' && v.protocol === 'udp') v.direction = 'upload';
+    if (v.protocol === 'tcp') delete v.rate_mode;
+    delete v.flood_note;
     v.dscp = Number(v.dscp);
     return v;
   });
-  $('[name=engine]', el).addEventListener('change', e => { $('[name=port]', el).value = e.target.value === 'iperf3' ? 5201 : (INFO.default_port || 5210); });
+  $('[name=engine]', el).addEventListener('change', e => { $('[name=ports]', el).value = e.target.value === 'iperf3' ? '5201' : dp; });
 }
 function perfServer(el) {
   el.innerHTML = `<div class="grid2"><div class="card"><div data-form></div>
-      <div class="muted" style="margin-top:14px">Headless far-end probe (no portal):<pre class="log">sudo netprobe --server-only --listen 5210</pre>Allow TCP+UDP on the port through host firewalls, e.g. <code>sudo ufw allow 5210</code>.</div></div>
+      <div class="muted" style="margin-top:14px">Headless far-end probe (no portal):<pre class="log">sudo netprobe --server-only --listen 5210-5217</pre>Allow TCP+UDP on the port(s) through host firewalls, e.g. <code>sudo ufw allow 5210:5217/tcp</code> and <code>sudo ufw allow 5210:5217/udp</code>.</div></div>
     <div><div class="card"><h3 style="margin-top:0">Active listeners</h3><div data-list class="muted">Loading…</div></div><div class="card"><h3 style="margin-top:0">Sessions received</h3><div data-sess></div></div></div></div>`;
   buildForm($('[data-form]', el), [
-    [{ name: 'port', label: 'Listen port', type: 'number', value: INFO.default_port || 5210 }, { name: 'proto', label: 'Protocols', type: 'select', options: [['both', 'TCP + UDP'], ['tcp', 'TCP'], ['udp', 'UDP']] }],
+    [{ name: 'port', label: 'Listen port(s)', value: String(INFO.default_port || 5210), help: 'One port, or a range such as 5210-5217 for multi-port bandwidth tests (max 64).' }, { name: 'proto', label: 'Protocols', type: 'select', options: [['both', 'TCP + UDP'], ['tcp', 'TCP'], ['udp', 'UDP']] }],
     { name: 'bind', label: 'Bind address', value: '0.0.0.0', help: '0.0.0.0 = all interfaces' },
-  ], async v => { try { await api('/api/server/start', { method: 'POST', body: v }); } catch (e) { alert(e.message); } poll(); }, 'Start listener');
+  ], async v => { try { const r = await api('/api/server/start', { method: 'POST', body: v }); if (r.errors && r.errors.length) alert('Some ports were not started:\n' + r.errors.join('\n')); } catch (e) { alert(e.message); } poll(); }, 'Start listener');
   const poll = async () => {
     const list = await api('/api/server/status').catch(() => []);
     const L = $('[data-list]', el), S = $('[data-sess]', el);
@@ -690,7 +711,7 @@ const SERVICE_FORMS = {
   ] },
 };
 VIEWS.services = el => {
-  el.innerHTML = `<h1>Service tests</h1><p class="sub">Check core infrastructure services from this probe's point of view.</p>
+  el.innerHTML = `<h1>Service tests</h1><p class="sub">Check core infrastructure services from this probe's point of view. No server to test against yet? Start the <a href="#simulator">Service simulator</a> on a far-end probe and test against that probe's address.</p>
     <div class="tabs" id="svcTabs">${Object.entries(SERVICE_FORMS).map(([k, v]) => `<button data-svc="${k}">${esc(v.label)}</button>`).join('')}</div>
     <div class="grid2"><div class="card" id="svcForm"></div><div id="svcOut"><div class="card empty">Pick a service and run the test.</div></div></div>`;
   const pick = k => {
@@ -702,6 +723,64 @@ VIEWS.services = el => {
   };
   $$('#svcTabs button').forEach(b => b.onclick = () => pick(b.dataset.svc));
   pick('dns');
+};
+
+// ---- Service simulator
+const SIM_SERVICES = [['dns', 'DNS (udp+tcp 53)'], ['ntp', 'NTP (udp 123)'], ['radius', 'RADIUS / ISE (udp 1812, 1813)'],
+  ['print', 'Printing (9100, 515, 631)'], ['ad', 'AD / DC (88, 135, 139, 389, 445, 464, 636, 3268, 3269, 5985, 9389 + DNS, NTP)'], ['http', 'HTTP / HTTPS (80, 443)']];
+let simPoll = null;
+VIEWS.simulator = el => {
+  el.innerHTML = `<h1>Service simulator</h1><p class="sub">Make a NetProbe probe answer like a DNS, NTP, RADIUS, print, domain controller or web server. Run it on the far-end probe, then point the <a href="#services">Service tests</a> at that probe's address to prove routing, ACLs, firewall rules, NAT and QoS end to end, before the real servers exist.</p>
+    <div class="grid2"><div class="card"><div data-form></div>
+      <div class="muted" style="margin-top:12px">Headless far end (no portal):<pre class="log">sudo NETPROBE_SIM_SECRET=&lt;secret&gt; netprobe --server-only \\
+  --simulate all --sim-domain corp.example.com</pre>
+      <b>Only run the simulator on test networks or isolated segments.</b> It answers every DNS name with this probe's address and accepts RADIUS logins, so clients that reach it by mistake would be misdirected. Ports below 1024 need root.</div></div>
+    <div data-status><div class="card empty">Loading…</div></div></div>`;
+  const agentOpts = [['', 'This probe (local)'], ...AGENTS.map(a => [String(a.id), 'Agent: ' + a.name])];
+  let target = '';
+  const q = () => target ? '?agent=' + encodeURIComponent(target) : '';
+  const f = buildForm($('[data-form]', el), [
+    { name: 'agent', label: 'Run the simulator on', type: 'select', value: '', options: agentOpts, show: () => AGENTS.length > 0 },
+    { name: 'services', label: 'Services to simulate', type: 'multi', strings: true, value: ['dns', 'ntp', 'http'], options: SIM_SERVICES },
+    { name: 'extra_tcp', label: 'Extra TCP ports to accept (optional)', placeholder: '22,3389,8000-8010', help: 'Connections are accepted and closed: useful to prove firewall rules for any application port.' },
+    [{ name: 'domain', label: 'Domain (DNS / AD)', value: 'netprobe.test', help: 'The simulated DC is sim-dc1.<domain>; SRV records point to it.' },
+     { name: 'answer_ip', label: 'DNS answer address', placeholder: 'auto = this probe', help: 'Every A query is answered with this address.' }],
+    { name: 'radius_secret', label: 'RADIUS shared secret', type: 'password', show: v => (v.services || []).includes('radius'), help: 'Use the same secret in the RADIUS test. Held in memory only, never saved.' },
+    [{ name: 'radius_user', label: 'Accept only user (blank = any)', show: v => (v.services || []).includes('radius') },
+     { name: 'radius_password', label: 'Password for that user', type: 'password', show: v => (v.services || []).includes('radius') }],
+    { name: 'vlan', label: 'VLAN to return on Access-Accept (optional)', placeholder: '120', show: v => (v.services || []).includes('radius') },
+    { name: 'bind', label: 'Bind address', value: '0.0.0.0', help: '0.0.0.0 = all interfaces. Pick one interface to answer only on a test segment.' },
+  ], async v => {
+    target = v.agent;
+    try { await api('/api/simulator/start' + q(), { method: 'POST', body: v }); } catch (e) { alert(e.message); }
+    poll();
+  }, 'Start simulator');
+  const stopBtn = document.createElement('button');
+  stopBtn.type = 'button'; stopBtn.className = 'btn danger'; stopBtn.textContent = '■ Stop';
+  $('.actions', f.form).appendChild(stopBtn);
+  stopBtn.onclick = async () => { try { await api('/api/simulator/stop' + q(), { method: 'POST', body: {} }); } catch (e) { alert(e.message); } poll(); };
+  f.form.addEventListener('change', e => { if (e.target.name === 'agent') { target = e.target.value; poll(); } });
+  const poll = async () => {
+    const out = $('[data-status]', el);
+    if (!out || !el.classList.contains('active')) return;
+    let s;
+    try { s = await api('/api/simulator' + q()); } catch (e) { out.innerHTML = `<div class="card">${chip('fail')} ${esc(e.message)}</div>`; return; }
+    if (!s.running) { out.innerHTML = '<div class="card empty">The simulator is stopped. Choose services and press Start.</div>'; return; }
+    const L = s.listeners || [];
+    const up = L.filter(x => x.ok).length;
+    const hits = L.reduce((a, x) => a + x.hits, 0);
+    out.innerHTML = `<div class="card"><div class="tiles">${tile('Listening', `${up}<small>of ${L.length}</small>`)}${tile('Requests answered', hits)}${tile('Print jobs received', s.jobs_received)}${tile('Domain', `<span style="font-size:14px">${esc(s.domain)}</span>`)}</div>
+      <div class="muted" style="margin-bottom:8px">Running since ${fmtTime(s.started)} on ${esc(s.bind)}. DNS answers: ${esc(s.answer_ip)}. ${s.services.includes('radius') ? `RADIUS user: ${esc(s.radius.user)}${s.radius.vlan ? ', VLAN ' + esc(s.radius.vlan) : ''}.` : ''}</div>
+      <div class="tablewrap"><table><tr><th>Service</th><th>Port</th><th>State</th><th class="num">Hits</th><th>Last client</th><th>Last seen</th></tr>
+      ${L.map(x => `<tr><td>${esc(x.service)}</td><td class="mono">${esc(x.proto)}/${x.port}${x.tls ? ' (TLS)' : ''}</td><td>${x.ok ? chip('pass').replace('PASS', 'LISTENING') : chip('fail').replace('FAIL', 'DOWN') + ` <span class="muted">${esc(x.error || '')}</span>`}</td>
+        <td class="num">${x.hits}</td><td class="mono">${esc(x.last_peer || '–')}</td><td class="muted">${x.last_ts ? ago(x.last_ts) : '–'}</td></tr>`).join('')}</table></div></div>
+      <div class="card"><h3 style="margin-top:0">Requests received</h3>${(s.events || []).length ? `<div class="tablewrap" style="max-height:420px"><table><tr><th>Time</th><th>Port</th><th>Client</th><th>DSCP</th><th>What happened</th></tr>
+      ${s.events.map(e => `<tr><td class="muted">${new Date(e.ts * 1000).toLocaleTimeString()}</td><td class="mono">${esc(e.listener || '')}</td><td class="mono">${esc(e.peer || '')}</td><td class="mono">${e.dscp == null ? '' : esc(DSCP_NAME[e.dscp] || e.dscp)}</td><td>${esc(e.detail)}</td></tr>`).join('')}</table></div>` : '<div class="muted">No requests yet.</div>'}
+      <div class="help" style="margin-top:6px">DSCP is shown for UDP services: the marking each request arrived with.</div></div>`;
+  };
+  clearInterval(simPoll);
+  simPoll = setInterval(poll, 2500);
+  poll();
 };
 
 // ---- QoS
@@ -1043,7 +1122,7 @@ async function refreshSide() {
   } catch (e) { $('#sideFoot').textContent = 'portal offline'; }
 }
 const rendered = {};
-const ALWAYS = ['dashboard', 'reports', 'topology', 'monitors', 'alerts', 'agents', 'about'];
+const ALWAYS = ['dashboard', 'reports', 'topology', 'monitors', 'alerts', 'agents', 'about', 'simulator'];
 function route() {
   const [v, arg] = (location.hash || '#dashboard').slice(1).split('/');
   const name = VIEWS[v] ? v : 'dashboard';

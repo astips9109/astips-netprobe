@@ -27,7 +27,7 @@ import time
 
 from flask import Flask, Response, jsonify, request, send_from_directory
 
-from netprobe import COPYRIGHT, DISCLAIMER, PRODUCT, __version__, agents, perf, services, trace
+from netprobe import COPYRIGHT, DISCLAIMER, PRODUCT, __version__, agents, perf, services, simulate, trace
 from netprobe.alerts import AlertEngine
 from netprobe.db import DB
 from netprobe.jobs import JobManager
@@ -37,6 +37,7 @@ app = Flask(__name__, static_folder=os.path.join(BASE, "static"), static_url_pat
 CFG = {"auth": None, "agent_token": None}
 db = jobs = alerts = None
 servers = {}  # port -> PerfServer
+SIM = {"sim": None, "cert_dir": os.path.join(BASE, "data")}  # service simulator
 running_monitors = {}  # monitor_id -> job
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-:_]{1,253}$")
@@ -241,14 +242,22 @@ def info():
 def server_start():
     p = request.get_json(force=True) or {}
     try:
-        port = int(p.get("port", perf.DEFAULT_PORT))
-        if port in servers and servers[port].running:
-            return bad("listener already running on %d" % port)
-        srv = perf.PerfServer(port, p.get("bind") or "0.0.0.0", p.get("proto", "both")).start()
-    except (OSError, ValueError) as e:
+        ports = perf.port_list(str(p.get("port") or perf.DEFAULT_PORT))
+        started, errors = [], []
+        for port in ports:
+            if port in servers and servers[port].running:
+                errors.append("%d: already running" % port)
+                continue
+            try:
+                servers[port] = perf.PerfServer(port, p.get("bind") or "0.0.0.0", p.get("proto", "both")).start()
+                started.append(port)
+            except OSError as e:
+                errors.append("%d: %s" % (port, e.strerror or e))
+    except ValueError as e:
         return bad(str(e))
-    servers[port] = srv
-    return jsonify({k: v for k, v in srv.status().items() if k != "sessions"})
+    if not started:
+        return bad("no listener started - " + "; ".join(errors[:5]))
+    return jsonify({"started": started, "errors": errors})
 
 
 @app.post("/api/server/stop")
@@ -268,6 +277,64 @@ def server_status():
         st["sessions"] = [{k: v for k, v in x.items() if k != "_st"} for x in st["sessions"]]
         out.append(st)
     return jsonify(out)
+
+
+# ------------------------------------------------------------------ service simulator
+def _agent_or_none():
+    aid = request.args.get("agent") or (request.get_json(silent=True) or {}).get("agent")
+    if not aid:
+        return None
+    rows = db.q("SELECT * FROM agents WHERE id=?", (int(aid),))
+    if not rows:
+        raise ValueError("unknown agent")
+    return rows[0]
+
+
+def sim_start(cfg):
+    if SIM["sim"] and SIM["sim"].running:
+        SIM["sim"].stop()
+        time.sleep(1.2)  # let listener threads release their ports
+    SIM["sim"] = simulate.Simulator(cert_dir=SIM["cert_dir"], **cfg).start()
+    return SIM["sim"]
+
+
+@app.get("/api/simulator")
+def simulator_status():
+    try:
+        ag = _agent_or_none()
+        if ag:
+            return jsonify(agents.call(ag, "GET", "/api/simulator"))
+    except (ValueError, RuntimeError) as e:
+        return bad(str(e), 502)
+    s = SIM["sim"]
+    return jsonify(s.status() if s else {"running": False, "listeners": [], "events": []})
+
+
+@app.post("/api/simulator/start")
+def simulator_start():
+    p = dict(request.get_json(force=True) or {})
+    try:
+        ag = _agent_or_none()
+        if ag:
+            p.pop("agent", None)
+            return jsonify(agents.call(ag, "POST", "/api/simulator/start", p, timeout=90))
+        cfg = simulate.parse_config(p)
+    except (ValueError, RuntimeError) as e:
+        return bad(str(e))
+    return jsonify(sim_start(cfg).status())
+
+
+@app.post("/api/simulator/stop")
+def simulator_stop():
+    try:
+        ag = _agent_or_none()
+        if ag:
+            return jsonify(agents.call(ag, "POST", "/api/simulator/stop", {}))
+    except (ValueError, RuntimeError) as e:
+        return bad(str(e), 502)
+    if SIM["sim"]:
+        SIM["sim"].stop()
+    return jsonify({"stopped": True})
 
 
 # ------------------------------------------------------------------ monitors
@@ -647,16 +714,47 @@ def main():
                     help="allow a central NetProbe portal to run tests on this probe with this bearer token")
     ap.add_argument("--cert", help="TLS certificate (PEM) to serve the portal over HTTPS")
     ap.add_argument("--key", help="TLS private key (PEM)")
-    ap.add_argument("--listen", type=int, metavar="PORT",
-                    help="start the TCP+UDP test listener on PORT at startup")
+    ap.add_argument("--listen", metavar="PORTS",
+                    help="start the TCP+UDP test listener at startup: 5210, or a range such as 5210-5217")
     ap.add_argument("--server-only", action="store_true",
                     help="run only the test listener (no web portal), like 'iperf3 -s'")
+    ap.add_argument("--simulate", metavar="LIST",
+                    help="answer as these services at startup: dns,ntp,radius,print,ad,http or all")
+    ap.add_argument("--sim-domain", default="netprobe.test", help="domain the simulated DC/DNS serves")
+    ap.add_argument("--sim-radius-secret", default=os.environ.get("NETPROBE_SIM_SECRET"),
+                    help="RADIUS shared secret for the simulator (or set NETPROBE_SIM_SECRET)")
+    ap.add_argument("--sim-radius-user", default=os.environ.get("NETPROBE_SIM_USER"),
+                    help="user:password the simulated RADIUS accepts (default: any)")
+    ap.add_argument("--sim-vlan", default="", help="VLAN the simulated RADIUS returns on accept")
+    ap.add_argument("--sim-tcp", default="", help="extra TCP ports to accept, e.g. 22,3389,8000-8010")
     a = ap.parse_args()
+    SIM["cert_dir"] = os.path.dirname(os.path.abspath(a.db))
     print("%s v%s\n%s Proprietary software - authorized use only." % (PRODUCT, __version__, COPYRIGHT))
+    if a.simulate:
+        names = list(simulate.SERVICES) if a.simulate.strip() == "all" else re.split(r"[\s,]+", a.simulate)
+        ru, _, rp = (a.sim_radius_user or "").partition(":")
+        if "radius" in names and not a.sim_radius_secret:
+            if a.simulate.strip() == "all":
+                names.remove("radius")
+                print("simulator: RADIUS skipped (no --sim-radius-secret / NETPROBE_SIM_SECRET)")
+            else:
+                sys.exit("--simulate radius needs --sim-radius-secret or NETPROBE_SIM_SECRET")
+        try:
+            cfg = simulate.parse_config({"services": names, "domain": a.sim_domain,
+                                         "radius_secret": a.sim_radius_secret or "",
+                                         "radius_user": ru, "radius_password": rp,
+                                         "vlan": a.sim_vlan, "extra_tcp": a.sim_tcp})
+        except ValueError as e:
+            sys.exit("--simulate: %s" % e)
+        sim = sim_start(cfg)
+        for L in sim.listeners:
+            print("simulator %-7s %s/%-5d %s" % (L["service"], L["proto"], L["port"],
+                                                 "listening" if L["ok"] else "NOT AVAILABLE: " + L["error"]))
     if a.server_only:
-        port = a.listen or perf.DEFAULT_PORT
-        perf.PerfServer(port).start()
-        print("test listener on tcp/udp %d - Ctrl+C to stop" % port)
+        for port in perf.port_list(a.listen or "", perf.DEFAULT_PORT):
+            perf.PerfServer(port).start()
+            print("test listener on tcp/udp %d" % port)
+        print("Ctrl+C to stop")
         try:
             while True:
                 time.sleep(3600)
@@ -670,8 +768,9 @@ def main():
     jobs = JobManager(db, on_done=on_result)
     threading.Thread(target=scheduler_loop, daemon=True, name="scheduler").start()
     if a.listen:
-        servers[a.listen] = perf.PerfServer(a.listen).start()
-        print("test listener on tcp/udp %d" % a.listen)
+        for port in perf.port_list(a.listen):
+            servers[port] = perf.PerfServer(port).start()
+            print("test listener on tcp/udp %d" % port)
     if a.agent_token:
         print("agent mode: central portals may run tests here with the configured token")
     if os.geteuid() != 0:
