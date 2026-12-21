@@ -1,0 +1,17 @@
+[Unit]
+Description=NetProbe network test portal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/netprobe
+ExecStart=/usr/bin/python3 /opt/netprobe/app.py $NETPROBE_ARGS
+WorkingDirectory=/opt/netprobe
+Restart=on-failure
+# raw sockets for native ICMP / traceroute and DSCP marking
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+User=root
+
+[Install]
+WantedBy=multi-user.target

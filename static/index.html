@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetProbe</title>
+<link rel="stylesheet" href="/static/app.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='6' cy='16' r='4' fill='%23338ced'/><circle cx='26' cy='8' r='4' fill='%2300a888'/><circle cx='26' cy='24' r='4' fill='%23e76624'/><path d='M6 16 26 8M6 16 26 24' stroke='%239c9c9c' stroke-width='2'/></svg>">
+</head>
+<body>
+<aside class="side">
+  <div class="brand"><svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true"><circle cx="6" cy="16" r="4" fill="#338ced"/><circle cx="26" cy="8" r="4" fill="#00a888"/><circle cx="26" cy="24" r="4" fill="#e76624"/><path d="M6 16 26 8M6 16 26 24" stroke="#9c9c9c" stroke-width="2"/></svg><span>NetProbe</span></div>
+  <nav id="nav">
+    <a data-view="dashboard" href="#dashboard">Dashboard</a>
+    <a data-view="perf" href="#perf">Throughput</a>
+    <a data-view="services" href="#services">Service tests</a>
+    <a data-view="qos" href="#qos">QoS / DSCP</a>
+    <a data-view="trace" href="#trace">Traceroute</a>
+    <a data-view="topology" href="#topology">Network map</a>
+    <a data-view="reports" href="#reports">Reports</a>
+  </nav>
+  <div class="side-foot" id="sideFoot"></div>
+</aside>
+<main id="main">
+  <section id="view-dashboard" class="view"></section>
+  <section id="view-perf" class="view"></section>
+  <section id="view-services" class="view"></section>
+  <section id="view-qos" class="view"></section>
+  <section id="view-trace" class="view"></section>
+  <section id="view-topology" class="view"></section>
+  <section id="view-reports" class="view"></section>
+</main>
+<div id="tooltip" class="tooltip" hidden></div>
+<div id="modal" class="modal" hidden><div class="modal-box"><button class="btn ghost modal-x" id="modalClose" aria-label="Close">✕</button><div id="modalBody"></div></div></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
