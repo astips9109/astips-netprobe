@@ -1,3 +1,5 @@
+# Copyright (c) 2026 AST-IP Solutions Inc. All rights reserved.
+# Proprietary and confidential. Unauthorized copying, distribution or use is prohibited.
 """iPerf-style throughput engine.
 
 Native NetProbe protocol (both ends run NetProbe):
@@ -25,6 +27,8 @@ import struct
 import subprocess
 import threading
 import time
+
+from .services import mos
 
 MAGIC = b"NPRB"
 TCP_HDR = struct.Struct("!4sBBIB")
@@ -548,6 +552,7 @@ def run_qos(job, host, port=DEFAULT_PORT, classes=None, count=50, interval_ms=20
                "jitter_ms": round(jit, 3), "fwd_dscp_seen": fwd_dscp,
                "fwd_dscp_hist": fwd, "ret_dscp_seen": ret_dscp if ret_dscp != -1 else None,
                "preserved": preserved if recv else None,
+               "mos": mos(sum(rtts) / recv / 2, jit, 100.0 * (count - recv) / count) if recv else None,
                # the far end re-marks its reply with the DSCP it received, so the return
                # path is judged against that value
                "return_preserved": (ret_dscp == fwd_dscp) if recv and ret_dscp != -1 else None}
@@ -563,6 +568,7 @@ def run_qos(job, host, port=DEFAULT_PORT, classes=None, count=50, interval_ms=20
     summary = {"classes": len(rows), "preserved": len(rows) - len(remarked),
                "remarked": len(remarked),
                "remarked_classes": ["%s->%s" % (r["dscp"], r["fwd_dscp_seen"]) for r in remarked],
-               "worst_loss_pct": max(r["loss_pct"] for r in rows)}
+               "worst_loss_pct": max(r["loss_pct"] for r in rows),
+               "min_mos": min([r["mos"] for r in rows if r["mos"] is not None], default=None)}
     status = "pass" if not remarked and summary["worst_loss_pct"] < 1 else "warn"
     return status, summary, {"rows": rows}

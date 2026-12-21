@@ -1,5 +1,5 @@
 [Unit]
-Description=NetProbe network test portal
+Description=AST-IP NetProbe network test portal (c) AST-IP Solutions Inc.
 After=network-online.target
 Wants=network-online.target
 

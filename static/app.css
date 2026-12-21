@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 AST-IP Solutions Inc. All rights reserved. Proprietary and confidential. */
 :root {
   color-scheme: dark;
   --page: #0b0b0b; --surface: #191919; --surface-2: #222222; --border: #303030;
@@ -16,7 +17,28 @@ code, pre, .mono { font-family: ui-monospace, "JetBrains Mono", Menlo, Consolas,
 
 .side { width: 210px; flex: none; background: var(--surface); border-right: 1px solid var(--border);
   display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; }
-.brand { display: flex; align-items: center; gap: 10px; padding: 18px 18px 14px; font-weight: 700; font-size: 17px; }
+.brand { display: block; background: #010f1a; padding: 12px 14px 10px; text-decoration: none; border-bottom: 1px solid var(--border); }
+.brand img { display: block; width: 100%; height: auto; }
+.brand .product { display: block; color: var(--text); font-weight: 650; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; margin-top: 6px; text-align: center; }
+.brand .product small { color: var(--text-2); font-weight: 400; letter-spacing: 0; text-transform: none; }
+.nav-group { color: var(--text-2); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; padding: 14px 18px 4px; }
+.badge { background: var(--critical); color: #fff; border-radius: 99px; font-size: 11px; padding: 0 7px; margin-left: 6px; font-weight: 700; }
+.legal-foot { max-width: 1280px; margin-top: 40px; padding-top: 14px; border-top: 1px solid var(--border); color: var(--text-2); font-size: 11.5px; }
+.legal-text { white-space: pre-wrap; color: var(--text-2); font-size: 13px; line-height: 1.6; }
+.ack-box { max-width: 720px; }
+.ack-logo { width: 280px; display: block; margin: 0 0 6px; }
+.print-head { display: none; }
+.strip { display: flex; gap: 2px; flex-wrap: wrap; margin: 6px 0 2px; }
+.strip i { width: 10px; height: 18px; border-radius: 2px; display: inline-block; cursor: default; }
+.mon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.mon { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; cursor: pointer; }
+.mon:hover { border-color: var(--text-2); }
+.mon .t { font-weight: 650; margin: 4px 0 2px; }
+.mon .m { color: var(--text-2); font-size: 12px; }
+.mon .v { margin-top: 6px; font-size: 13px; }
+.sev { font-weight: 700; font-size: 12px; }
+.sev.critical { color: var(--critical); } .sev.warning { color: var(--warning); } .sev.info { color: var(--text-2); }
+.chg { color: var(--serious); font-weight: 650; }
 nav a { display: block; padding: 9px 18px; color: var(--text-2); text-decoration: none; border-left: 3px solid transparent; }
 nav a:hover { color: var(--text); background: var(--surface-2); }
 nav a.active { color: var(--text); border-left-color: var(--s1); background: var(--surface-2); }
@@ -118,6 +140,8 @@ details summary { cursor: pointer; color: var(--text-2); margin-top: 10px; }
 @media print {
   :root { --page: #fff; --surface: #fff; --surface-2: #f3f3f3; --border: #ddd; --text: #191919; --text-2: #555; --grid: #e7e7e7; color-scheme: light; }
   .side, .noprint, .actions, .modal-x { display: none !important; }
+  .print-head { display: block; background: #010f1a; padding: 10px 16px; border-radius: 6px; margin-bottom: 14px; }
+  .print-head img { height: 60px; }
   main { padding: 0; }
   .card { break-inside: avoid; }
 }

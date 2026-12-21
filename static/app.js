@@ -1,4 +1,5 @@
-/* NetProbe portal - vanilla JS, no external dependencies (works offline). */
+/* AST-IP NetProbe portal - vanilla JS, no external dependencies (works offline).
+ * Copyright (c) 2026 AST-IP Solutions Inc. All rights reserved. Proprietary and confidential. */
 'use strict';
 
 // ------------------------------------------------------------------ helpers
@@ -10,6 +11,7 @@ const fmtTime = ts => new Date(ts * 1000).toLocaleString();
 const fmtMbps = v => v === null || v === undefined ? '–' : v >= 1000 ? (v / 1000).toFixed(2) + ' Gbit/s' : (+v).toFixed(2) + ' Mbit/s';
 const STATUS_ICON = { pass: '✓', warn: '!', fail: '✕', error: '✕', running: '●' };
 const chip = s => `<span class="chip ${esc(s)}">${STATUS_ICON[s] || '•'} ${esc(String(s).toUpperCase())}</span>`;
+const mosCell = m => m == null ? '–' : `${m >= 4 ? '✓' : m >= 3.6 ? '!' : '✕'} ${(+m).toFixed(2)}`;
 const tile = (k, v, unit = '') => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${v}${unit ? `<small>${esc(unit)}</small>` : ''}</div></div>`;
 const kv = obj => `<table class="kv">${Object.entries(obj || {}).filter(([, v]) => v !== null && v !== undefined && v !== '').map(([k, v]) =>
   `<tr><td>${esc(k)}</td><td class="mono">${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</td></tr>`).join('')}</table>`;
@@ -29,6 +31,7 @@ const DSCP = [['0', 'CS0 / BE (0)'], ['8', 'CS1 scavenger (8)'], ['10', 'AF11 (1
 const DSCP_NAME = Object.fromEntries(DSCP.map(([v, l]) => [v, l.replace(/\s*\(\d+\)$/, '')]));
 
 let INFO = {};
+let AGENTS = [];
 
 // ------------------------------------------------------------------ tooltip
 const tip = $('#tooltip');
@@ -84,6 +87,35 @@ function buildForm(el, fields, onSubmit, submitLabel = 'Run test') {
   form.addEventListener('submit', e => { e.preventDefault(); onSubmit(values(), form); });
   update();
   return { form, values };
+}
+
+/* A test form: optional "Run from" agent picker, Run, and "Schedule as monitor". */
+function testForm(formEl, endpoint, fields, outEl, render, prep = v => v, label = 'Run test') {
+  const agentField = { name: 'agent', label: 'Run from', type: 'select', value: '',
+    options: [['', 'This probe (local)'], ...AGENTS.map(a => [String(a.id), 'Agent: ' + a.name])], show: () => AGENTS.length > 0 };
+  const f = buildForm(formEl, [agentField, ...fields], v => runJob('/api/' + endpoint, prep(v), outEl, render), label);
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = 'btn'; b.textContent = '⏱ Schedule as monitor';
+  $('.actions', formEl).appendChild(b);
+  b.onclick = () => { if (f.form.reportValidity()) scheduleDialog(endpoint, prep(f.values())); };
+  return f;
+}
+
+function scheduleDialog(endpoint, payload) {
+  const tgt = payload.host || payload.hosts || payload.urls || payload.servers || payload.server || payload.domain || '';
+  const name = `${endpoint.replace('service/', '').toUpperCase()} ${tgt}`.trim().slice(0, 60);
+  $('#modalBody').innerHTML = `<h2 style="margin-top:0">Schedule as monitor</h2><p class="muted">The test runs automatically on this interval${payload.agent ? ' from the selected agent' : ''}; results feed timelines, reports and alert rules.</p><div data-f></div>`;
+  $('#modal').hidden = false;
+  buildForm($('[data-f]', $('#modalBody')), [
+    { name: 'name', label: 'Monitor name', value: name, required: true },
+    { name: 'interval_s', label: 'Interval', type: 'select', value: '300', options: [['60', 'Every minute'], ['300', 'Every 5 minutes'], ['600', 'Every 10 minutes'], ['900', 'Every 15 minutes'], ['1800', 'Every 30 minutes'], ['3600', 'Every hour'], ['21600', 'Every 6 hours'], ['86400', 'Daily']] },
+  ], async v => {
+    const p = { ...payload }; const agent = p.agent; delete p.agent;
+    try {
+      await api('/api/monitors', { method: 'POST', body: { name: v.name, endpoint, payload: p, interval_s: Number(v.interval_s), agent_id: agent ? Number(agent) : null } });
+      $('#modal').hidden = true; location.hash = '#monitors';
+    } catch (e) { alert(e.message); }
+  }, 'Create monitor');
 }
 
 // ------------------------------------------------------------------ job runner
@@ -344,9 +376,10 @@ function renderQos(el, j, live) {
   const rows = (live ? j.progress.rows : j.data.rows) || [], s = j.summary || {};
   const verdict = r => r.received === 0 ? chip('fail') + ' no reply' : r.preserved ? chip('pass') + ' preserved' : chip('warn') + ` re-marked → ${r.fwd_dscp_seen}`;
   const retv = r => r.return_preserved === null || r.return_preserved === undefined ? '–' : r.return_preserved ? '✓ ' + r.ret_dscp_seen : '! ' + r.ret_dscp_seen;
-  el.innerHTML = `${!live ? `<div class="tiles">${tile('Classes tested', fmt(s.classes))}${tile('Preserved', fmt(s.preserved))}${tile('Re-marked', fmt(s.remarked))}${tile('Worst loss', fmt(s.worst_loss_pct), '%')}</div>${s.error ? `<div class="hint">${esc(s.error)}</div>` : ''}` : ''}
-    <div class="tablewrap"><table><tr><th>Class</th><th class="num">DSCP sent</th><th class="num">Seen at far end</th><th>Forward path</th><th>Return path</th><th class="num">Loss %</th><th class="num">RTT avg</th><th class="num">min / max</th><th class="num">Jitter</th></tr>
-    ${rows.map(r => `<tr><td>${esc(r.class)}</td><td class="num">${r.dscp}</td><td class="num">${fmt(r.fwd_dscp_seen)}</td><td>${verdict(r)}</td><td>${retv(r)}</td><td class="num">${fmt(r.loss_pct)}</td><td class="num">${fmt(r.rtt_avg, 3)}</td><td class="num">${fmt(r.rtt_min, 3)} / ${fmt(r.rtt_max, 3)}</td><td class="num">${fmt(r.jitter_ms, 3)}</td></tr>`).join('')}</table></div>
+  el.innerHTML = `${!live ? `<div class="tiles">${tile('Classes tested', fmt(s.classes))}${tile('Preserved', fmt(s.preserved))}${tile('Re-marked', fmt(s.remarked))}${tile('Worst loss', fmt(s.worst_loss_pct), '%')}${tile('Lowest MOS', mosCell(s.min_mos))}</div>${s.error ? `<div class="hint">${esc(s.error)}</div>` : ''}` : ''}
+    <div class="tablewrap"><table><tr><th>Class</th><th class="num">DSCP sent</th><th class="num">Seen at far end</th><th>Forward path</th><th>Return path</th><th class="num">Loss %</th><th class="num">RTT avg</th><th class="num">min / max</th><th class="num">Jitter</th><th class="num">MOS</th></tr>
+    ${rows.map(r => `<tr><td>${esc(r.class)}</td><td class="num">${r.dscp}</td><td class="num">${fmt(r.fwd_dscp_seen)}</td><td>${verdict(r)}</td><td>${retv(r)}</td><td class="num">${fmt(r.loss_pct)}</td><td class="num">${fmt(r.rtt_avg, 3)}</td><td class="num">${fmt(r.rtt_min, 3)} / ${fmt(r.rtt_max, 3)}</td><td class="num">${fmt(r.jitter_ms, 3)}</td><td class="num">${mosCell(r.mos)}</td></tr>`).join('')}</table></div>
+    <div class="muted" style="font-size:12px;margin-top:6px">MOS = estimated voice quality (E-model, 1–4.5) from RTT, jitter and loss: ≥4.0 good · 3.6–4.0 fair · &lt;3.6 poor.</div>
     <div class="chart-title">Average RTT per class (ms) — EF/AF41 should not be worse than best effort under load</div><div data-c></div>`;
   barChart($('[data-c]', el), rows.map(r => ({
     label: `${r.class}`, value: r.rtt_avg, color: 'var(--s1)',
@@ -388,10 +421,10 @@ const SERVICE_RENDER = {
   icmp(el, j, live) {
     const s = j.summary || {}, rows = (live ? j.progress.rows : j.data.rows) || [];
     el.innerHTML = `${!live ? `<div class="tiles">${tile('Hosts', fmt(s.hosts))}${tile('Reachable', fmt(s.reachable))}${tile('Avg RTT', fmt(s.avg_ms, 3), 'ms')}${tile('Worst loss', fmt(s.max_loss_pct), '%')}</div>` : ''}
-      <div class="tablewrap"><table><tr><th>Host</th><th>IP</th><th>Status</th><th class="num">Sent</th><th class="num">Loss %</th><th class="num">Min</th><th class="num">Avg</th><th class="num">Max</th><th class="num">StDev</th><th class="num">Jitter</th></tr>
+      <div class="tablewrap"><table><tr><th>Host</th><th>IP</th><th>Status</th><th class="num">Sent</th><th class="num">Loss %</th><th class="num">Min</th><th class="num">Avg</th><th class="num">Max</th><th class="num">StDev</th><th class="num">Jitter</th><th class="num">MOS</th></tr>
       ${rows.map(r => `<tr><td>${esc(r.host)}</td><td class="mono">${esc(r.ip || '')}</td><td>${chip(r.status)}</td><td class="num">${fmt(r.sent)}</td><td class="num">${fmt(r.loss_pct)}</td>
-        <td class="num">${fmt(r.rtt?.min, 3)}</td><td class="num">${fmt(r.rtt?.avg, 3)}</td><td class="num">${fmt(r.rtt?.max, 3)}</td><td class="num">${fmt(r.rtt?.stdev, 3)}</td><td class="num">${fmt(r.jitter_ms, 3)}</td></tr>
-        ${r.error ? `<tr><td colspan="10" class="muted">${esc(r.error)}</td></tr>` : ''}`).join('')}</table></div>
+        <td class="num">${fmt(r.rtt?.min, 3)}</td><td class="num">${fmt(r.rtt?.avg, 3)}</td><td class="num">${fmt(r.rtt?.max, 3)}</td><td class="num">${fmt(r.rtt?.stdev, 3)}</td><td class="num">${fmt(r.jitter_ms, 3)}</td><td class="num">${mosCell(r.mos)}</td></tr>
+        ${r.error ? `<tr><td colspan="11" class="muted">${esc(r.error)}</td></tr>` : ''}`).join('')}</table></div>
       <div class="chart-title">RTT per echo (ms)${rows.length > 3 ? ' — first 3 hosts' : ''}</div><div data-c></div>`;
     const colors = ['var(--s1)', 'var(--s2)', 'var(--s3)'];
     lineChart($('[data-c]', el), rows.slice(0, 3).filter(r => r.series).map((r, i) => ({ name: r.host, color: colors[i], points: r.series.map((v, k) => ({ x: k + 1, y: v })) })),
@@ -436,6 +469,34 @@ const SERVICE_RENDER = {
     }
     el.innerHTML = html;
   },
+  http(el, j) {
+    const s = j.summary, rows = j.data.rows || [];
+    const PH = [['dns_ms', 'DNS', 'var(--s1)'], ['connect_ms', 'TCP connect', 'var(--s2)'], ['tls_ms', 'TLS', 'var(--s3)'], ['wait_ms', 'Wait (server)', '#d28e05'], ['receive_ms', 'Receive', '#e24d8b']];
+    const maxT = Math.max(1, ...rows.map(r => r.total_ms || 0));
+    el.innerHTML = `<div class="tiles">${tile('URLs', fmt(s.urls))}${tile('Healthy', fmt(s.ok))}${tile('Avg response', fmt(s.avg_total_ms, 1), 'ms')}${tile('Avg TTFB', fmt(s.avg_ttfb_ms, 1), 'ms')}${tile('Min cert validity', s.min_cert_days == null ? '–' : fmt(s.min_cert_days, 0), 'days')}</div>
+      <div class="chart-title">Response time breakdown (ms)</div>
+      <div class="legend">${PH.map(([, n, c]) => `<span><i style="background:${c};border-radius:2px"></i>${n}</span>`).join('')}</div>
+      ${rows.map((r, i) => `<div style="margin:10px 0"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${chip(r.status)} <span class="mono">${esc(r.url)}</span>
+        <span class="muted">${r.status_code ? 'HTTP ' + r.status_code + ' ' + esc(r.reason || '') : ''} ${r.total_ms != null ? '· ' + fmt(r.total_ms, 1) + ' ms' : ''}</span></div>
+        ${r.total_ms != null ? `<svg width="100%" height="20" viewBox="0 0 1000 20" preserveAspectRatio="none" data-wf="${i}" style="display:block;margin-top:5px">${(() => { let x = 0; return PH.map(([k, n, c]) => { const w = (r[k] || 0) / maxT * 1000; const g = `<rect data-ph="${k}" x="${x}" y="2" width="${Math.max(w - 2, w > 0 ? 1 : 0)}" height="16" rx="2" fill="${c}"/>`; x += w; return g; }).join(''); })()}</svg>` : ''}
+        ${(r.problems || []).map(p => `<div class="hint">${esc(p)}</div>`).join('')}</div>`).join('')}
+      <h3>Details</h3><div class="tablewrap"><table><tr><th>URL</th><th>IP</th><th class="num">DNS</th><th class="num">Connect</th><th class="num">TLS</th><th class="num">TTFB</th><th class="num">Total</th><th class="num">Bytes</th><th>TLS / certificate</th><th>Server</th></tr>
+      ${rows.map(r => `<tr><td class="mono">${esc(r.url)}</td><td class="mono">${esc(r.ip || '')}</td><td class="num">${fmt(r.dns_ms, 1)}</td><td class="num">${fmt(r.connect_ms, 1)}</td><td class="num">${fmt(r.tls_ms, 1)}</td><td class="num">${fmt(r.ttfb_ms, 1)}</td><td class="num">${fmt(r.total_ms, 1)}</td><td class="num">${fmt(r.bytes)}</td>
+        <td>${r.tls_version ? `${esc(r.tls_version)} · ${esc(r.cert_subject || '')} <span class="muted">(${r.cert_issuer ? esc(r.cert_issuer) + ', ' : ''}${fmt(r.cert_days_left, 0)} days left)</span>` : '–'}</td><td>${esc(r.server || '')}</td></tr>`).join('')}</table></div>`;
+    $$('[data-wf]', el).forEach(svg => $$('rect', svg).forEach(rc => {
+      const r = rows[svg.dataset.wf], ph = PH.find(p => p[0] === rc.dataset.ph);
+      rc.addEventListener('mousemove', e => showTip(e, `<b>${ph[1]}</b>: ${fmt(r[ph[0]], 2)} ms<br><span class="muted">${PH.map(([k, n]) => `${n} ${fmt(r[k], 1)}`).join(' · ')}</span>`));
+      rc.addEventListener('mouseleave', hideTip);
+    }));
+  },
+  mtu(el, j) {
+    const s = j.summary, rows = j.data.rows || [];
+    el.innerHTML = `<div class="tiles">${tile('Destinations', fmt(s.hosts))}${tile('Smallest path MTU', fmt(s.min_path_mtu), 'bytes')}${tile('Black holes suspected', fmt(s.black_holes))}</div>
+      <div class="tablewrap"><table><tr><th>Destination</th><th>Status</th><th class="num">Interface MTU</th><th class="num">Path MTU</th><th class="num">TCP MSS</th><th>Reported by</th><th>Probes</th></tr>
+      ${rows.map(r => `<tr><td>${esc(r.host)} <span class="muted mono">${esc(r.ip || '')}</span></td><td>${chip(r.status)}</td><td class="num">${fmt(r.interface_mtu)}</td><td class="num">${fmt(r.path_mtu)}</td><td class="num">${r.path_mtu ? r.path_mtu - 40 : '–'}</td>
+        <td class="mono">${esc(r.frag_needed_from || '')}</td><td class="muted mono">${(r.steps || []).map(x => `${x.size}:${x.result}`).join(' ')}</td></tr>
+        ${r.hint || r.error ? `<tr><td colspan="7"><div class="hint">${esc(r.hint || r.error)}</div></td></tr>` : ''}`).join('')}</table></div>`;
+  },
   ports(el, j) {
     const s = j.summary, rows = j.data.rows || [];
     el.innerHTML = `<div class="tiles">${tile('Hosts', fmt(s.hosts))}${tile('Ports / host', fmt(s.ports))}${tile('Open total', fmt(s.open))}</div>` +
@@ -447,22 +508,29 @@ const SERVICE_RENDER = {
 const VIEWS = {};
 
 VIEWS.dashboard = async el => {
-  el.innerHTML = `<h1>Dashboard</h1><p class="sub">Probe status and recent activity</p><div id="dashBody"><div class="empty">Loading…</div></div>`;
-  const [info, res] = await Promise.all([api('/api/info'), api('/api/results?limit=300&since=' + (Date.now() / 1000 - 86400))]);
+  el.innerHTML = `<h1>Dashboard</h1><p class="sub">Monitor health, active alerts and recent activity</p><div id="dashBody"><div class="empty">Loading…</div></div>`;
+  const [info, res, mons, act] = await Promise.all([api('/api/info'), api('/api/results?limit=300&since=' + (Date.now() / 1000 - 86400)),
+    api('/api/monitors'), api('/api/alerts?state=active')]);
   INFO = info;
   const n = res.length, pass = res.filter(r => r.status === 'pass').length;
   const perfs = res.filter(r => r.kind === 'perf' && r.summary.mbps);
   const icmp = res.filter(r => r.subtype === 'icmp' && r.summary.avg_ms != null);
-  $('#dashBody').innerHTML = `<div class="tiles">${tile('Tests (24 h)', n)}${tile('Pass rate', n ? Math.round(pass / n * 100) : '–', '%')}
-    ${tile('Warnings', res.filter(r => r.status === 'warn').length)}${tile('Failures', res.filter(r => r.status === 'fail').length)}
+  const healthy = mons.filter(m => m.enabled && m.last_status === 'pass').length;
+  $('#dashBody').innerHTML = `<div class="tiles">${tile('Monitors', mons.length)}${tile('Healthy monitors', mons.length ? `${healthy}/${mons.filter(m => m.enabled).length}` : '–')}
+    ${tile('Active alerts', act.length)}${tile('Tests (24 h)', n)}${tile('Pass rate (24 h)', n ? Math.round(pass / n * 100) : '–', '%')}
     ${tile('Avg throughput', perfs.length ? fmt(perfs.reduce((a, r) => a + r.summary.mbps, 0) / perfs.length) : '–', 'Mbit/s')}
     ${tile('Avg ICMP RTT', icmp.length ? fmt(icmp.reduce((a, r) => a + r.summary.avg_ms, 0) / icmp.length, 3) : '–', 'ms')}</div>
-    <div class="grid2"><div class="card"><h3 style="margin-top:0">This probe</h3>${kv({ Hostname: info.hostname, 'Running as root': info.root ? 'yes (raw sockets available)' : 'no – ICMP/trace use system tools', 'System DNS': info.dns,
+    <div class="card"><h3 style="margin-top:0">Monitor health <a class="muted" style="font-weight:400;font-size:12px" href="#monitors">all monitors →</a></h3>
+      ${mons.length ? `<div class="mon-grid">${mons.slice(0, 12).map(m => monitorCard(m)).join('')}</div>` : '<div class="empty">No monitors yet. Open any test and press <b>⏱ Schedule as monitor</b> to run it continuously.</div>'}</div>
+    <div class="card"><h3 style="margin-top:0">Active alerts <a class="muted" style="font-weight:400;font-size:12px" href="#alerts">alerts &amp; rules →</a></h3>${alertsTable(act.slice(0, 10))}</div>
+    <div class="grid2"><div class="card"><h3 style="margin-top:0">This probe</h3>${kv({ Hostname: info.hostname, Version: info.version, 'Running as root': info.root ? 'yes (raw sockets available)' : 'no – ICMP/trace use system tools', 'Agent mode': info.agent_mode ? 'enabled (central portal may run tests here)' : 'off', 'System DNS': info.dns,
       Tools: Object.entries(info.tools).map(([k, v]) => `${k} ${v ? '✓' : '✕'}`).join('  ') })}
       <h3>Interfaces</h3><table>${info.interfaces.map(i => `<tr><td>${esc(i.name)}</td><td class="mono">${i.addrs.map(esc).join('<br>') || '<span class="muted">no IPv4</span>'}</td><td class="muted">${esc(i.state || '')} ${i.mtu ? 'mtu ' + i.mtu : ''}</td></tr>`).join('')}</table>
       <h3>Test listeners (server role)</h3>${info.servers.length ? info.servers.map(s => `<div>${chip(s.running ? 'pass' : 'fail').replace(/PASS|FAIL/, s.running ? 'LISTENING' : 'STOPPED')} ${esc(s.bind)}:${s.port} ${esc(s.proto)}</div>`).join('') : '<div class="muted">None. Start one under Throughput → Server.</div>'}</div>
     <div class="card"><h3 style="margin-top:0">Recent results</h3>${resultsTable(res.slice(0, 15))}</div></div>`;
   bindResultsTable($('#dashBody'));
+  bindMonitorCards($('#dashBody'));
+  bindAlerts($('#dashBody'), () => VIEWS.dashboard(el));
 };
 
 function keyMetric(r) {
@@ -470,7 +538,7 @@ function keyMetric(r) {
   if (s.error) return esc(s.error).slice(0, 80);
   switch (r.kind === 'service' ? r.subtype : r.kind) {
     case 'perf': return `${fmtMbps(s.mbps)}${s.protocol === 'UDP' ? ` · loss ${fmt(s.loss_pct)}% · jitter ${fmt(s.jitter_ms, 3)} ms` : ` · ${fmt(s.retransmits)} retr`}`;
-    case 'qos': return `${s.preserved}/${s.classes} classes preserved${s.remarked ? ' · re-marked ' + s.remarked_classes.join(', ') : ''}`;
+    case 'qos': return `${s.preserved}/${s.classes} classes preserved${s.remarked ? ' · re-marked ' + s.remarked_classes.join(', ') : ''}${s.min_mos != null ? ' · MOS ' + s.min_mos : ''}`;
     case 'trace': return `${s.hops} hops · ${s.reached ? fmt(s.dest_avg_ms, 3) + ' ms' : 'not reached'}`;
     case 'dns': return `${s.queries - s.failed}/${s.queries} ok · ${fmt(s.avg_ms, 3)} ms`;
     case 'ntp': return `${s.reachable}/${s.servers} reachable · max offset ${fmt(s.max_abs_offset_ms, 3)} ms`;
@@ -479,20 +547,23 @@ function keyMetric(r) {
     case 'print': return `${s.reachable}/${s.printers} printers reachable`;
     case 'ad': return `${s.healthy}/${s.dcs_tested} DCs healthy`;
     case 'ports': return `${s.open}/${s.ports * s.hosts} open`;
+    case 'http': return `${s.ok}/${s.urls} ok · ${fmt(s.avg_total_ms, 1)} ms${s.min_cert_days != null ? ' · cert ' + fmt(s.min_cert_days, 0) + ' d' : ''}`;
+    case 'mtu': return `path MTU ${fmt(s.min_path_mtu)}${s.black_holes ? ' · black hole!' : ''}`;
   }
   return '';
 }
 function resultsTable(rows, actions = false) {
   if (!rows.length) return '<div class="empty">No results yet – run a test.</div>';
-  return `<div class="tablewrap"><table><tr><th>Time</th><th>Test</th><th>Target</th><th>Status</th><th>Result</th>${actions ? '<th class="noprint"></th>' : ''}</tr>
-    ${rows.map(r => `<tr class="click" data-rid="${r.id}"><td class="muted" style="white-space:nowrap">${fmtTime(r.ts)}</td><td>${esc(r.kind)}/${esc(r.subtype)}</td><td class="mono">${esc((r.target || '').slice(0, 40))}</td><td>${chip(r.status)}</td><td>${keyMetric(r)}</td>
+  const ag = rows.some(r => r.agent), mon = rows.some(r => r.monitor_id);
+  return `<div class="tablewrap"><table><tr><th>Time</th><th>Test</th><th>Target</th>${ag ? '<th>From</th>' : ''}<th>Status</th><th>Result</th>${actions ? '<th class="noprint"></th>' : ''}</tr>
+    ${rows.map(r => `<tr class="click" data-rid="${r.id}"><td class="muted" style="white-space:nowrap">${fmtTime(r.ts)}</td><td>${esc(r.kind)}/${esc(r.subtype)}${mon && r.monitor_id ? ' <span class="muted" title="scheduled monitor">⏱</span>' : ''}</td><td class="mono">${esc((r.target || '').slice(0, 40))}</td>${ag ? `<td>${esc(r.agent || 'local')}</td>` : ''}<td>${chip(r.status)}</td><td>${keyMetric(r)}</td>
       ${actions ? `<td class="noprint"><button class="btn sm ghost danger" data-del="${r.id}" title="Delete">✕</button></td>` : ''}</tr>`).join('')}</table></div>`;
 }
 function bindResultsTable(el, onDelete) {
   $$('[data-rid]', el).forEach(tr => tr.addEventListener('click', async e => {
     if (e.target.closest('[data-del]')) return;
     const r = await api('/api/results/' + tr.dataset.rid);
-    $('#modalBody').innerHTML = `<h2 style="margin-top:0">${esc(r.kind)} / ${esc(r.subtype)} ${chip(r.status)}</h2><p class="muted">${esc(r.target)} · ${fmtTime(r.ts)} · ${fmt(r.duration, 1)} s · #${r.id}</p><div data-res></div>
+    $('#modalBody').innerHTML = `<h2 style="margin-top:0">${esc(r.kind)} / ${esc(r.subtype)} ${chip(r.status)}</h2><p class="muted">${esc(r.target)} · ${r.agent ? 'from agent ' + esc(r.agent) + ' · ' : ''}${fmtTime(r.ts)} · ${fmt(r.duration, 1)} s · #${r.id}</p><div data-res></div>
       <details><summary>Parameters &amp; raw data</summary><pre class="log">${esc(JSON.stringify({ params: r.data.params, summary: r.summary }, null, 1))}</pre><div class="log mono">${esc((r.data.log || []).join('\n'))}</div></details>`;
     $('#modal').hidden = false;
     renderResult(r.kind, r.subtype, r.summary, r.data, $('[data-res]', $('#modalBody')));
@@ -521,7 +592,7 @@ VIEWS.perf = el => {
 };
 function perfClient(el) {
   el.innerHTML = `<div class="grid2"><div class="card" data-form></div><div data-out><div class="card empty">Configure a test and press Run.</div></div></div>`;
-  buildForm($('[data-form]', el), [
+  const fields = [
     { name: 'engine', label: 'Engine', type: 'select', value: 'native', options: [['native', 'NetProbe (remote NetProbe server)'], ['iperf3', 'iperf3 (any iperf3 -s server)']] },
     { name: 'host', label: 'Server address', placeholder: '10.0.0.10 or host.example.com', required: true },
     [{ name: 'port', label: 'Port', type: 'number', value: INFO.default_port || 5210 }, { name: 'protocol', label: 'Protocol', type: 'select', options: [['tcp', 'TCP'], ['udp', 'UDP']] }],
@@ -532,11 +603,12 @@ function perfClient(el) {
     [{ name: 'length', label: 'UDP datagram size (bytes)', type: 'number', value: 1400, show: v => v.protocol === 'udp' },
      { name: 'window', label: 'Socket buffer (bytes, 0 = auto)', type: 'number', value: 0, show: v => v.protocol === 'tcp' && v.engine === 'native' }],
     { name: 'dscp', label: 'DSCP marking (QoS tag on test traffic)', type: 'select', value: '0', options: DSCP },
-  ], v => {
+  ];
+  testForm($('[data-form]', el), 'perf', fields, $('[data-out]', el), renderPerf, v => {
     if (v.engine === 'iperf3' && v.port === (INFO.default_port || 5210)) v.port = 5201;
     if (v.engine === 'native' && v.protocol === 'udp') v.direction = 'upload';
     v.dscp = Number(v.dscp);
-    runJob('/api/perf', v, $('[data-out]', el), renderPerf);
+    return v;
   });
   $('[name=engine]', el).addEventListener('change', e => { $('[name=port]', el).value = e.target.value === 'iperf3' ? 5201 : (INFO.default_port || 5210); });
 }
@@ -600,6 +672,17 @@ const SERVICE_FORMS = {
     { name: 'dcs', label: 'Specific DCs (optional, overrides discovery)', placeholder: 'dc01.corp.example.com 10.0.0.5' },
     { name: 'dns_server', label: 'DNS server to query (blank = system resolver)', placeholder: INFO.dns || '' },
   ] },
+  http: { label: 'HTTP / HTTPS', fields: () => [
+    { name: 'urls', label: 'URLs (space/comma separated)', type: 'textarea', value: '', placeholder: 'https://intranet.corp.local/ https://login.microsoftonline.com/' },
+    [{ name: 'method', label: 'Method', type: 'select', options: ['GET', 'HEAD'] }, { name: 'expect_status', label: 'Expected status', value: '200-399' }],
+    [{ name: 'timeout', label: 'Timeout (s)', type: 'number', value: 10, step: 'any' }, { name: 'warn_ms', label: 'Warn if slower than (ms)', type: 'number', value: 2000 }],
+    { name: 'match', label: 'Content must contain (optional)', placeholder: 'Sign in' },
+    { name: 'verify_tls', label: 'Verify TLS certificate (hostname + chain)', type: 'checkbox', value: true },
+  ] },
+  mtu: { label: 'Path MTU', fields: () => [
+    { name: 'hosts', label: 'Destinations', type: 'textarea', placeholder: '10.0.0.10 vpn-peer.example.com', help: 'Finds the largest packet that crosses the path without fragmentation (DF set). Detects tunnels/VPN overhead and PMTUD black holes. Needs root.' },
+    [{ name: 'max_mtu', label: 'Upper bound (bytes)', type: 'number', value: 9000 }, { name: 'timeout', label: 'Probe timeout (s)', type: 'number', value: 1, step: 'any' }],
+  ] },
   ports: { label: 'TCP ports', fields: () => [
     { name: 'hosts', label: 'Hosts', type: 'textarea', placeholder: '10.0.0.10 10.0.0.11' },
     { name: 'ports', label: 'Ports (list and ranges)', value: '22,53,80,88,135,389,443,445,636,3389', help: 'e.g. 20-25,80,443,8000-8100 (max 2048 ports)' },
@@ -613,10 +696,9 @@ VIEWS.services = el => {
   const pick = k => {
     $$('#svcTabs button').forEach(b => b.classList.toggle('active', b.dataset.svc === k));
     $('#svcOut').innerHTML = '<div class="card empty">Configure and run the test.</div>';
-    buildForm($('#svcForm'), SERVICE_FORMS[k].fields(), v => {
-      if (v.dscp !== undefined) v.dscp = Number(v.dscp);
-      runJob('/api/service/' + k, v, $('#svcOut'), SERVICE_RENDER[k] && ['icmp', 'ad'].includes(k) ? SERVICE_RENDER[k] : null);
-    });
+    testForm($('#svcForm'), 'service/' + k, SERVICE_FORMS[k].fields(), $('#svcOut'),
+      ['icmp', 'ad'].includes(k) ? SERVICE_RENDER[k] : null,
+      v => { if (v.dscp !== undefined) v.dscp = Number(v.dscp); return v; });
   };
   $$('#svcTabs button').forEach(b => b.onclick = () => pick(b.dataset.svc));
   pick('dns');
@@ -628,25 +710,25 @@ VIEWS.qos = el => {
     the network trusts, re-marks or bleaches your markings, in both directions, along with per-class loss, latency and jitter.</p>
     <div class="grid2"><div class="card" data-form></div><div data-out><div class="card empty">Needs a NetProbe listener on the far end (Throughput → Server, or <code>--server-only</code>).</div></div></div>`;
   const classes = DSCP.filter(([v]) => [0, 8, 10, 18, 24, 26, 34, 40, 46, 48].includes(Number(v)));
-  buildForm($('[data-form]', el), [
+  testForm($('[data-form]', el), 'qos', [
     { name: 'host', label: 'NetProbe server address', required: true },
     [{ name: 'port', label: 'UDP port', type: 'number', value: INFO.default_port || 5210 }, { name: 'count', label: 'Probes per class', type: 'number', value: 50 }],
     { name: 'interval_ms', label: 'Probe interval (ms)', type: 'number', value: 20 },
     { name: 'classes', label: 'DSCP classes', type: 'multi', value: [0, 10, 18, 26, 34, 46, 48], options: classes },
-  ], v => runJob('/api/qos', v, $('[data-out]', el), renderQos));
+  ], $('[data-out]', el), renderQos);
 };
 
 // ---- Traceroute
 VIEWS.trace = el => {
   el.innerHTML = `<h1>Traceroute &amp; path analysis</h1><p class="sub">MTR-style hop-by-hop analysis with a visual map. Several rounds give per-hop loss and latency spread.</p>
     <div class="card" data-form></div><div data-out></div>`;
-  buildForm($('[data-form]', el), [
+  testForm($('[data-form]', el), 'trace', [
     [{ name: 'host', label: 'Destination', required: true, placeholder: '8.8.8.8 or host.example.com' }, { name: 'mode', label: 'Probe type', type: 'select', options: [['icmp', 'ICMP echo'], ['udp', 'UDP'], ['tcp', 'TCP SYN (system traceroute)']] }],
     [{ name: 'rounds', label: 'Rounds (MTR-style)', type: 'number', value: 3 }, { name: 'probes', label: 'Probes per hop per round', type: 'number', value: 3 }],
     [{ name: 'max_hops', label: 'Max hops', type: 'number', value: 30 }, { name: 'timeout', label: 'Probe timeout (s)', type: 'number', value: 2, step: 'any' }],
     [{ name: 'port', label: 'Destination port', type: 'number', value: 33434, show: v => v.mode !== 'icmp', help: 'TCP: e.g. 443 to trace through firewalls' }, { name: 'dscp', label: 'DSCP marking', type: 'select', value: '0', options: DSCP }],
     { name: 'engine', label: 'Engine', type: 'select', options: [['auto', 'Auto (native raw sockets when root)'], ['native', 'Native'], ['system', 'System traceroute']] },
-  ], v => { v.dscp = Number(v.dscp); runJob('/api/trace', v, $('[data-out]', el), renderTrace); });
+  ], $('[data-out]', el), renderTrace, v => { v.dscp = Number(v.dscp); return v; });
   $('[name=mode]', el).addEventListener('change', e => { $('[name=port]', el).value = e.target.value === 'tcp' ? 443 : 33434; });
 };
 
@@ -722,23 +804,266 @@ VIEWS.reports = async el => {
   load();
 };
 
+// ------------------------------------------------------------------ monitors
+const STATUS_COLOR = { pass: 'var(--good)', warn: 'var(--warning)', fail: 'var(--critical)' };
+const METRICS = {
+  perf: [['mbps', 'Throughput', 'Mbit/s'], ['loss_pct', 'UDP loss', '%'], ['jitter_ms', 'Jitter', 'ms'], ['retransmits', 'TCP retransmits', '']],
+  qos: [['min_mos', 'Lowest voice MOS', ''], ['worst_loss_pct', 'Worst class loss', '%'], ['remarked', 'Re-marked classes', '']],
+  trace: [['dest_avg_ms', 'End-to-end RTT', 'ms'], ['hops', 'Hop count', ''], ['dest_loss_pct', 'Destination loss', '%']],
+  'service/icmp': [['avg_ms', 'Average RTT', 'ms'], ['max_loss_pct', 'Packet loss', '%'], ['min_mos', 'Voice MOS', '']],
+  'service/dns': [['avg_ms', 'Resolution time', 'ms'], ['failed', 'Failed queries', '']],
+  'service/ntp': [['max_abs_offset_ms', 'Clock offset', 'ms'], ['avg_delay_ms', 'Delay', 'ms']],
+  'service/http': [['avg_total_ms', 'Response time', 'ms'], ['avg_ttfb_ms', 'Time to first byte', 'ms'], ['min_cert_days', 'Certificate days left', 'days']],
+  'service/radius': [['avg_ms', 'Authentication time', 'ms']],
+  'service/ad': [['healthy', 'Healthy DCs', '']],
+  'service/mtu': [['min_path_mtu', 'Path MTU', 'bytes']],
+  'service/ports': [['open', 'Open ports', '']],
+  'service/print': [['reachable', 'Printers reachable', '']],
+};
+const metricsFor = (kind, sub) => METRICS[kind === 'service' ? 'service/' + sub : kind] || [];
+const ago = t => { if (!t) return 'never'; const d = Date.now() / 1000 - t; return d < 60 ? Math.round(d) + 's ago' : d < 3600 ? Math.round(d / 60) + ' min ago' : d < 86400 ? (d / 3600).toFixed(1) + ' h ago' : (d / 86400).toFixed(1) + ' d ago'; };
+const every = s => s >= 86400 ? 'daily' : s >= 3600 ? `every ${s / 3600} h` : `every ${s / 60} min`;
+
+function statusStrip(results) {
+  return `<div class="strip">${results.map(r => `<i data-sr="${r.id}" style="background:${STATUS_COLOR[r.status] || 'var(--silent)'}" title="${esc(new Date(r.ts * 1000).toLocaleString() + ' · ' + r.status.toUpperCase())}"></i>`).join('')}</div>`;
+}
+function monitorCard(m, strip = '') {
+  const st = m.running ? 'running' : m.last_status && ['pass', 'warn', 'fail'].includes(m.last_status) ? m.last_status : null;
+  return `<div class="mon" data-mon="${m.id}" style="${m.enabled ? '' : 'opacity:.55'}">
+    <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">${st ? chip(st) : `<span class="chip info">${m.enabled ? '… PENDING' : 'PAUSED'}</span>`}
+      <span class="noprint" style="display:flex;gap:4px"><button class="btn sm" data-mrun="${m.id}" title="Run now">▶</button><button class="btn sm" data-mtog="${m.id}" data-en="${m.enabled}" title="${m.enabled ? 'Pause' : 'Resume'}">${m.enabled ? '❚❚' : '↻'}</button></span></div>
+    <div class="t">${esc(m.name)}</div>
+    <div class="m">${esc(m.kind)}/${esc(m.subtype)} → <span class="mono">${esc((m.target || '').slice(0, 40))}</span></div>
+    <div class="m">${every(m.interval_s)} · ${m.agent ? 'from agent ' + esc(m.agent) : 'local probe'} · last ${ago(m.last_run)}</div>
+    ${m.last_summary ? `<div class="v">${keyMetric({ kind: m.kind, subtype: m.subtype, summary: m.last_summary })}</div>` : ''}${strip}</div>`;
+}
+function bindMonitorCards(el, reload) {
+  $$('[data-mon]', el).forEach(c => c.addEventListener('click', e => { if (!e.target.closest('button')) location.hash = '#monitors/' + c.dataset.mon; }));
+  $$('[data-mrun]', el).forEach(b => b.onclick = async () => { await api(`/api/monitors/${b.dataset.mrun}/run`, { method: 'POST' }); b.textContent = '…'; setTimeout(() => reload && reload(), 1500); });
+  $$('[data-mtog]', el).forEach(b => b.onclick = async () => { await api(`/api/monitors/${b.dataset.mtog}`, { method: 'PATCH', body: { enabled: b.dataset.en !== '1' } }); reload && reload(); });
+}
+
+VIEWS.monitors = async (el, arg) => {
+  if (arg) return monitorDetail(el, Number(arg));
+  el.innerHTML = `<h1>Monitors</h1><p class="sub">Scheduled tests that run continuously from this probe or from remote agents. Create one from any test page with <b>⏱ Schedule as monitor</b>.</p><div id="monList"><div class="empty">Loading…</div></div>`;
+  const load = async () => {
+    const mons = await api('/api/monitors');
+    if (!mons.length) { $('#monList').innerHTML = '<div class="card empty">No monitors yet.<br><br>Open <a href="#trace">Traceroute</a>, <a href="#services">Service tests</a>, <a href="#qos">QoS</a> or <a href="#perf">Throughput</a>, configure a test and press <b>⏱ Schedule as monitor</b>.</div>'; return; }
+    const hist = await Promise.all(mons.map(m => api(`/api/results?monitor_id=${m.id}&limit=40`).catch(() => [])));
+    $('#monList').innerHTML = `<div class="legend"><span><i style="background:var(--good);border-radius:2px"></i>✓ pass</span><span><i style="background:var(--warning);border-radius:2px"></i>! warn</span><span><i style="background:var(--critical);border-radius:2px"></i>✕ fail</span><span>strip = last 40 runs, oldest → newest</span></div>
+      <div class="mon-grid">${mons.map((m, i) => monitorCard(m, statusStrip(hist[i].slice().reverse()))).join('')}</div>`;
+    bindMonitorCards($('#monList'), load);
+  };
+  await load();
+};
+
+function pathSegments(rows) {
+  const segs = [];
+  for (const r of rows) {
+    if (!r.summary.reached || !r.data?.hops) continue;
+    const hops = r.data.hops.map(h => h.ip || '*'), sig = hops.join('>');
+    const last = segs[segs.length - 1];
+    if (last && last.sig === sig) { last.to = r.ts; last.n++; } else segs.push({ sig, hops, from: r.ts, to: r.ts, n: 1 });
+  }
+  return segs;
+}
+
+async function monitorDetail(el, id) {
+  const m = (await api('/api/monitors')).find(x => x.id === id);
+  if (!m) { el.innerHTML = '<div class="card empty">Monitor not found. <a href="#monitors">Back</a></div>'; return; }
+  el.innerHTML = `<a href="#monitors" class="muted noprint">← All monitors</a><h1>${esc(m.name)}</h1>
+    <p class="sub">${esc(m.kind)}/${esc(m.subtype)} → <span class="mono">${esc(m.target)}</span> · ${every(m.interval_s)} · ${m.agent ? 'from agent ' + esc(m.agent) : 'local probe'} · ${m.enabled ? 'active' : 'paused'}</p>
+    <div class="card noprint"><div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end" class="form">
+      <div><label>Time range</label><select id="mRange"><option value="21600">Last 6 hours</option><option value="86400" selected>Last 24 hours</option><option value="604800">Last 7 days</option><option value="2592000">Last 30 days</option></select></div>
+      <div><label>Interval</label><select id="mInt">${[[60, '1 min'], [300, '5 min'], [600, '10 min'], [900, '15 min'], [1800, '30 min'], [3600, '1 h'], [21600, '6 h'], [86400, '24 h']].map(([v, l]) => `<option value="${v}" ${v === m.interval_s ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="actions" style="margin:0"><button class="btn primary" id="mRun">▶ Run now</button><button class="btn" id="mTog">${m.enabled ? '❚❚ Pause' : '↻ Resume'}</button>
+      <a class="btn" href="#alerts" id="mRule">+ Alert rule</a><button class="btn danger" id="mDel">Delete</button></div></div></div>
+    <div id="mBody"><div class="empty">Loading…</div></div>`;
+  $('#mRun').onclick = async () => { await api(`/api/monitors/${id}/run`, { method: 'POST' }); $('#mRun').textContent = 'Running…'; setTimeout(load, 4000); };
+  $('#mTog').onclick = async () => { await api(`/api/monitors/${id}`, { method: 'PATCH', body: { enabled: !m.enabled } }); monitorDetail(el, id); };
+  $('#mInt').onchange = async e => { await api(`/api/monitors/${id}`, { method: 'PATCH', body: { interval_s: Number(e.target.value) } }); };
+  $('#mDel').onclick = async () => { if (confirm('Delete this monitor? Its stored results are kept.')) { await api(`/api/monitors/${id}`, { method: 'DELETE' }); location.hash = '#monitors'; } };
+  $('#mRule').onclick = () => { sessionStorage.setItem('np_rule_monitor', String(id)); };
+  const load = async () => {
+    const since = Date.now() / 1000 - Number($('#mRange').value);
+    const rows = (await api(`/api/results?monitor_id=${id}&limit=3000&since=${since}${m.kind === 'trace' ? '&full=1' : ''}`)).reverse();
+    const al = (await api('/api/alerts?limit=200')).filter(a => a.monitor_id === id);
+    const n = rows.length, cnt = st => rows.filter(r => r.status === st).length;
+    const mets = metricsFor(m.kind, m.subtype).filter(([k]) => rows.some(r => typeof r.summary[k] === 'number'));
+    const last = rows[rows.length - 1];
+    let h = `<div class="tiles">${tile('Runs', n)}${tile('Availability', n ? fmt(100 * (n - cnt('fail')) / n, 1) : '–', '%')}${tile('✓ Pass', cnt('pass'))}${tile('! Warn', cnt('warn'))}${tile('✕ Fail', cnt('fail'))}
+      ${mets.slice(0, 2).map(([k, l, u]) => tile('Latest ' + l.toLowerCase(), last && last.summary[k] != null ? fmt(last.summary[k], 3) : '–', u)).join('')}${tile('Active alerts', al.filter(a => a.state === 'active').length)}</div>
+      <div class="card"><h3 style="margin-top:0">Status timeline</h3>${n ? statusStrip(rows) : '<div class="muted">No runs in this range yet.</div>'}</div>
+      <div class="grid2" style="grid-template-columns:1fr 1fr">${mets.map(([k, l, u]) => `<div class="card"><h3 style="margin-top:0">${esc(l)}${u ? ` (${esc(u)})` : ''}</h3><div data-mc="${k}"></div></div>`).join('')}</div>`;
+    if (m.kind === 'trace') {
+      const segs = pathSegments(rows);
+      h += `<div class="card"><h3 style="margin-top:0">Path history <span class="muted" style="font-weight:400">(${segs.length} distinct path${segs.length === 1 ? '' : 's'} – new hops highlighted)</span></h3>
+        ${segs.length ? `<div class="tablewrap"><table><tr><th>From</th><th>To</th><th class="num">Runs</th><th>Path</th></tr>${segs.slice().reverse().map((sg, i, arr) => {
+          const prev = arr[i + 1];
+          return `<tr><td class="muted">${fmtTime(sg.from)}</td><td class="muted">${fmtTime(sg.to)}</td><td class="num">${sg.n}</td><td class="mono">${sg.hops.map((ip, k) => `<span class="${prev && ip !== '*' && !prev.hops.includes(ip) ? 'chg' : ''}">${esc(ip)}</span>`).join(' → ')}</td></tr>`;
+        }).join('')}</table></div>` : '<div class="muted">No complete paths yet.</div>'}</div>
+        <div class="card"><h3 style="margin-top:0">Latest path</h3><div id="mMap"></div></div>`;
+    }
+    h += `<div class="card"><h3 style="margin-top:0">Alerts for this monitor</h3>${alertsTable(al.slice(0, 20), true)}</div>
+      <div class="card"><h3 style="margin-top:0">Runs</h3>${resultsTable(rows.slice().reverse().slice(0, 100))}</div>`;
+    $('#mBody').innerHTML = h;
+    const tf = t => { const d = new Date(t * 1000); return Number($('#mRange').value) > 86400 ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); };
+    for (const [k, l, u] of mets) {
+      lineChart($(`[data-mc="${k}"]`, $('#mBody')), [{ name: l, color: 'var(--s1)', points: rows.filter(r => typeof r.summary[k] === 'number').map(r => ({ x: r.ts, y: r.summary[k], tip: r.status.toUpperCase() })) }],
+        { unit: u, xFmt: tf, xTip: t => new Date(t * 1000).toLocaleString(), yFmt: v => +v.toFixed(3), height: 190 });
+    }
+    if (m.kind === 'trace' && last && last.data?.hops) hopMap($('#mMap'), last.data.hops, last.summary);
+    bindResultsTable($('#mBody'));
+    bindAlerts($('#mBody'), load);
+    $$('[data-sr]', $('#mBody')).forEach(i => i.addEventListener('click', () => { const tr = $(`[data-rid="${i.dataset.sr}"]`, $('#mBody')); tr ? tr.click() : null; }));
+  };
+  $('#mRange').onchange = load;
+  load();
+}
+
+// ------------------------------------------------------------------ alerts
+function alertsTable(rows, history = false) {
+  if (!rows.length) return `<div class="empty">${history ? 'No alerts.' : '✓ No active alerts.'}</div>`;
+  return `<div class="tablewrap"><table><tr><th>Severity</th><th>State</th><th>Since</th><th>Last seen</th><th class="num">Count</th><th>Alert</th><th class="noprint"></th></tr>
+    ${rows.map(a => `<tr><td><span class="sev ${esc(a.severity)}">${a.severity === 'critical' ? '✕' : a.severity === 'warning' ? '!' : 'i'} ${esc(a.severity.toUpperCase())}</span></td>
+      <td>${a.state === 'active' ? '<b>active</b>' : `<span class="muted">cleared ${ago(a.cleared_ts)}</span>`}</td><td class="muted">${fmtTime(a.first_ts)}</td><td class="muted">${ago(a.last_ts)}</td><td class="num">${a.count}</td>
+      <td>${esc(a.message)}${a.monitor_id ? ` <a href="#monitors/${a.monitor_id}">monitor →</a>` : ''}</td>
+      <td class="noprint">${a.state === 'active' ? `<button class="btn sm" data-aclr="${a.id}">Clear</button>` : ''}</td></tr>`).join('')}</table></div>`;
+}
+function bindAlerts(el, reload) {
+  $$('[data-aclr]', el).forEach(b => b.onclick = async () => { await api(`/api/alerts/${b.dataset.aclr}/clear`, { method: 'POST' }); refreshSide(); reload && reload(); });
+}
+const SCOPES = [['', 'Any monitored test'], ['perf', 'Throughput'], ['qos', 'QoS / voice'], ['trace', 'Traceroute'], ...Object.keys(METRICS).filter(k => k.startsWith('service/')).map(k => [k, 'Service: ' + k.split('/')[1].toUpperCase()])];
+const COND_TEXT = r => r.condition === 'status_fail' ? 'test fails' : r.condition === 'status_not_pass' ? 'test warns or fails' : r.condition === 'path_change' ? 'route changes' : `${r.metric} ${r.op} ${r.threshold}`;
+
+VIEWS.alerts = el => {
+  el.innerHTML = `<h1>Alerts</h1><p class="sub">Rules are evaluated on every scheduled monitor run. Alerts open once, count repeats, and resolve automatically when the condition clears.</p>
+    <div class="tabs" id="alTabs"><button data-t="active">Active</button><button data-t="history">History</button><button data-t="rules">Rules</button><button data-t="notify">Notifications</button></div><div id="alBody"></div>`;
+  const tabs = {
+    async active(b) { b.innerHTML = `<div class="card">${alertsTable(await api('/api/alerts?state=active'))}</div>`; bindAlerts(b, () => tabs.active(b)); },
+    async history(b) { b.innerHTML = `<div class="card">${alertsTable(await api('/api/alerts?limit=500'), true)}</div>`; bindAlerts(b, () => tabs.history(b)); },
+    async rules(b) {
+      const [rules, mons] = await Promise.all([api('/api/rules'), api('/api/monitors')]);
+      const monName = id => (mons.find(m => m.id === id) || {}).name || '#' + id;
+      const allMetrics = {};
+      Object.entries(METRICS).forEach(([sc, ms]) => ms.forEach(([k, l]) => { (allMetrics[k] = allMetrics[k] || { l, sc: [] }).sc.push(sc); }));
+      b.innerHTML = `<div class="grid2"><div class="card"><h3 style="margin-top:0">New rule</h3><div id="ruleForm"></div></div>
+        <div class="card"><h3 style="margin-top:0">Rules</h3><div class="tablewrap"><table><tr><th>On</th><th>Name</th><th>Applies to</th><th>Condition</th><th>Severity</th><th></th></tr>
+        ${rules.map(r => `<tr><td><input type="checkbox" data-ren="${r.id}" ${r.enabled ? 'checked' : ''} style="width:auto"></td><td>${esc(r.name)}${r.webhook ? ' <span class="muted" title="custom webhook">↗</span>' : ''}</td>
+          <td>${r.monitor_id ? 'monitor: ' + esc(monName(r.monitor_id)) : esc((SCOPES.find(x => x[0] === (r.kind === 'service' ? 'service/' + r.subtype : r.kind || '')) || [, r.kind])[1])}</td>
+          <td class="mono">${esc(COND_TEXT(r))}</td><td><span class="sev ${esc(r.severity)}">${esc(r.severity)}</span></td><td><button class="btn sm ghost danger" data-rdel="${r.id}">✕</button></td></tr>`).join('')}</table></div></div></div>`;
+      const preMon = sessionStorage.getItem('np_rule_monitor') || ''; sessionStorage.removeItem('np_rule_monitor');
+      buildForm($('#ruleForm', b), [
+        { name: 'name', label: 'Rule name', required: true, placeholder: 'Core path latency high' },
+        { name: 'scope', label: 'Applies to', type: 'select', options: SCOPES },
+        { name: 'monitor_id', label: 'Only this monitor (optional)', type: 'select', value: preMon, options: [['', 'All matching monitors'], ...mons.map(m => [String(m.id), m.name])] },
+        { name: 'condition', label: 'Condition', type: 'select', value: 'metric', options: [['metric', 'Metric crosses a threshold'], ['status_fail', 'Test fails'], ['status_not_pass', 'Test warns or fails'], ['path_change', 'Route changes (traceroute)']] },
+        [{ name: 'metric', label: 'Metric', type: 'select', options: Object.entries(allMetrics).map(([k, v]) => [k, `${v.l} (${k})`]), show: v => v.condition === 'metric' },
+         { name: 'op', label: 'Operator', type: 'select', options: ['>', '>=', '<', '<=', '==', '!='], show: v => v.condition === 'metric' }],
+        [{ name: 'threshold', label: 'Threshold', type: 'number', value: 100, step: 'any', show: v => v.condition === 'metric' },
+         { name: 'severity', label: 'Severity', type: 'select', value: 'warning', options: ['critical', 'warning', 'info'] }],
+        { name: 'webhook', label: 'Webhook override (optional)', placeholder: 'https://hooks.slack.com/…', help: 'Leave blank to use the global notification settings.' },
+      ], async v => {
+        const [kind, subtype] = v.scope.includes('/') ? v.scope.split('/') : [v.scope, ''];
+        try { await api('/api/rules', { method: 'POST', body: { ...v, kind, subtype, monitor_id: v.monitor_id ? Number(v.monitor_id) : null } }); tabs.rules(b); } catch (e) { alert(e.message); }
+      }, 'Add rule');
+      $$('[data-ren]', b).forEach(c => c.onchange = () => api(`/api/rules/${c.dataset.ren}`, { method: 'PATCH', body: { enabled: c.checked } }));
+      $$('[data-rdel]', b).forEach(x => x.onclick = async () => { if (confirm('Delete rule?')) { await api(`/api/rules/${x.dataset.rdel}`, { method: 'DELETE' }); tabs.rules(b); } });
+    },
+    async notify(b) {
+      const st = await api('/api/settings');
+      b.innerHTML = `<div class="grid2"><div class="card" id="nForm"></div><div class="card"><h3 style="margin-top:0">How notifications are sent</h3><div class="muted">
+        <p><b>Webhook</b>: JSON POST with a <code>text</code> field (works with Slack and Microsoft Teams incoming webhooks) plus a structured <code>alert</code> object for SOAR / ITSM tools.</p>
+        <p><b>Syslog</b>: RFC 3164 over UDP, facility local0; critical → severity 2, warning → 4, resolved → 6. Point it at your SIEM.</p>
+        <p><b>Retention</b>: results and cleared alerts older than this are purged hourly.</p></div></div></div>`;
+      buildForm($('#nForm', b), [
+        { name: 'webhook_url', label: 'Webhook URL', value: st.webhook_url || '', placeholder: 'https://hooks.slack.com/services/…' },
+        [{ name: 'syslog_host', label: 'Syslog server', value: st.syslog_host || '', placeholder: '10.0.0.50' }, { name: 'syslog_port', label: 'Syslog port (UDP)', type: 'number', value: st.syslog_port || 514 }],
+        { name: 'retention_days', label: 'Keep results for (days)', type: 'number', value: st.retention_days || 90 },
+      ], async v => { try { await api('/api/settings', { method: 'POST', body: v }); alert('Saved'); } catch (e) { alert(e.message); } }, 'Save');
+      const t = document.createElement('button'); t.type = 'button'; t.className = 'btn'; t.textContent = 'Send test notification';
+      t.onclick = async () => { await api('/api/settings/test-notify', { method: 'POST' }); t.textContent = 'Sent ✓'; };
+      $('.actions', $('#nForm', b)).appendChild(t);
+    },
+  };
+  const pick = t => { $$('#alTabs button').forEach(x => x.classList.toggle('active', x.dataset.t === t)); tabs[t]($('#alBody')); };
+  $$('#alTabs button').forEach(x => x.onclick = () => pick(x.dataset.t));
+  pick(sessionStorage.getItem('np_rule_monitor') ? 'rules' : 'active');
+};
+
+// ------------------------------------------------------------------ agents
+VIEWS.agents = async el => {
+  el.innerHTML = `<h1>Agents</h1><p class="sub">Run any test or monitor <i>from</i> remote NetProbe probes (branch offices, data centres, cloud VPCs) and compare the network from every vantage point in one portal.</p>
+    <div class="grid2"><div><div class="card"><h3 style="margin-top:0">Add agent</h3><div id="agForm"></div></div>
+      <div class="card"><h3 style="margin-top:0">Set up a remote agent</h3><div class="muted">On the remote Kali host:</div>
+        <pre class="log">sudo ./install.sh
+sudo netprobe --listen 5210 --agent-token &lt;TOKEN&gt; \\
+     --auth admin:&lt;password&gt; --cert cert.pem --key key.pem</pre>
+        <div class="muted">Allow this portal to reach the agent's portal port (default 8080). Use HTTPS on untrusted networks. The token lets this portal run tests on the agent; keep it secret.</div></div></div>
+    <div class="card"><h3 style="margin-top:0">Registered agents</h3><div id="agList"></div></div></div>`;
+  const tok = () => { const a = new Uint8Array(24); crypto.getRandomValues(a); return [...a].map(b => b.toString(16).padStart(2, '0')).join(''); };
+  buildForm($('#agForm'), [
+    { name: 'name', label: 'Agent name', required: true, placeholder: 'branch-chicago' },
+    { name: 'url', label: 'Agent URL', required: true, placeholder: 'https://10.20.0.5:8080' },
+    { name: 'token', label: 'Agent token', type: 'text', value: tok(), required: true, help: 'Start the agent with this exact --agent-token value (min. 16 characters).' },
+    { name: 'verify_tls', label: 'Verify agent TLS certificate', type: 'checkbox', value: true },
+  ], async v => { try { await api('/api/agents', { method: 'POST', body: v }); AGENTS = await api('/api/agents'); rendered.perf = rendered.services = rendered.qos = rendered.trace = false; VIEWS.agents(el); } catch (e) { alert(e.message); } }, 'Add agent');
+  const list = await api('/api/agents');
+  $('#agList').innerHTML = list.length ? `<div class="tablewrap"><table><tr><th>Name</th><th>URL</th><th>Status</th><th>Host</th><th class="num">API RTT</th><th></th></tr>
+    ${list.map(a => `<tr data-ag="${a.id}"><td><b>${esc(a.name)}</b></td><td class="mono">${esc(a.url)}</td><td data-st>${a.last_seen ? `<span class="muted">seen ${ago(a.last_seen)}</span>` : '<span class="muted">never checked</span>'}</td>
+      <td data-host>${a.last_info ? esc(a.last_info.hostname) + ' · v' + esc(a.last_info.version) + (a.last_info.root ? ' · root' : '') : ''}</td><td class="num" data-lat>${a.last_info ? fmt(a.last_info.latency_ms, 1) + ' ms' : ''}</td>
+      <td style="white-space:nowrap"><button class="btn sm" data-chk="${a.id}">Check</button> <button class="btn sm ghost danger" data-del="${a.id}">✕</button></td></tr>`).join('')}</table></div>` : '<div class="empty">No agents registered.</div>';
+  $$('[data-chk]').forEach(b => b.onclick = async () => {
+    const tr = b.closest('tr'); $('[data-st]', tr).innerHTML = '<span class="muted">checking…</span>';
+    const r = await api(`/api/agents/${b.dataset.chk}/check`, { method: 'POST' });
+    $('[data-st]', tr).innerHTML = r.ok ? chip('pass').replace('PASS', 'ONLINE') : `${chip('fail').replace('FAIL', 'OFFLINE')} <span class="muted">${esc(r.error)}</span>`;
+    if (r.ok) { $('[data-host]', tr).textContent = `${r.info.hostname} · v${r.info.version}${r.info.root ? ' · root' : ''}`; $('[data-lat]', tr).textContent = fmt(r.info.latency_ms, 1) + ' ms'; }
+  });
+  $$('[data-del]', $('#agList')).forEach(b => b.onclick = async () => { if (confirm('Remove agent? Monitors using it are paused.')) { await api(`/api/agents/${b.dataset.del}`, { method: 'DELETE' }); AGENTS = await api('/api/agents'); rendered.perf = rendered.services = rendered.qos = rendered.trace = false; VIEWS.agents(el); } });
+  $$('[data-chk]').forEach(b => b.click());
+};
+
+// ------------------------------------------------------------------ about & legal
+VIEWS.about = el => {
+  el.innerHTML = `<div class="card" style="max-width:860px"><div style="background:#010f1a;border-radius:8px;padding:18px;text-align:center"><img src="/static/logo.png" alt="AST-IP Solutions" style="max-width:420px;width:100%"></div>
+    <h1 style="margin-top:18px">${esc(INFO.product || 'AST-IP NetProbe')} <span class="muted" style="font-size:14px;font-weight:400">version ${esc(INFO.version || '')}</span></h1>
+    <p><b>${esc(INFO.copyright || '')}</b></p>
+    <h2>Legal notice</h2><div class="legal-text">${esc(INFO.disclaimer || '')}</div>
+    <h2>Third-party components</h2><div class="muted">Python standard library (PSF License) · Flask, Werkzeug, Jinja2, Click, ItsDangerous, MarkupSafe, Blinker (BSD-3-Clause) · optional system tools: iperf3 (BSD), traceroute (GPL), iputils (GPL/BSD) invoked as separate programs.</div></div>`;
+};
+
 // ------------------------------------------------------------------ router
 async function refreshSide() {
   try {
     const i = await api('/api/info');
     INFO = i;
-    $('#sideFoot').innerHTML = `<div><b>${esc(i.hostname)}</b></div><div>${i.root ? 'root ✓' : 'not root'} · ${i.servers.filter(s => s.running).length} listener(s)</div><div>${i.active_jobs.length} test(s) running</div>`;
+    $('#ver').textContent = 'v' + i.version;
+    const b = $('#alertBadge'); b.hidden = !i.active_alerts; b.textContent = i.active_alerts;
+    $('#sideFoot').innerHTML = `<div><b>${esc(i.hostname)}</b></div><div>${i.root ? 'root ✓' : 'not root'} · ${i.servers.filter(s => s.running).length} listener(s)</div><div>${i.active_jobs.length} test(s) running</div><div style="margin-top:6px">${esc(i.copyright)}</div>`;
   } catch (e) { $('#sideFoot').textContent = 'portal offline'; }
 }
 const rendered = {};
+const ALWAYS = ['dashboard', 'reports', 'topology', 'monitors', 'alerts', 'agents', 'about'];
 function route() {
-  const v = (location.hash || '#dashboard').slice(1);
+  const [v, arg] = (location.hash || '#dashboard').slice(1).split('/');
   const name = VIEWS[v] ? v : 'dashboard';
   $$('#nav a').forEach(a => a.classList.toggle('active', a.dataset.view === name));
   $$('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + name));
-  // dashboard/reports/topology always refresh; test pages keep their last result
-  if (!rendered[name] || ['dashboard', 'reports', 'topology'].includes(name)) { rendered[name] = true; VIEWS[name]($('#view-' + name)); }
+  hideTip();
+  if (!rendered[name] || ALWAYS.includes(name)) { rendered[name] = true; VIEWS[name]($('#view-' + name), arg); }
+}
+function acknowledge() {
+  if (localStorage.getItem('np_ack_v2')) return;
+  $('#ackText').textContent = INFO.disclaimer || '';
+  $('#ack').hidden = false;
+  $('#ackOk').onclick = () => { localStorage.setItem('np_ack_v2', String(Date.now())); $('#ack').hidden = true; };
 }
 addEventListener('hashchange', route);
-refreshSide().then(route);
+(async () => {
+  await refreshSide();
+  AGENTS = await api('/api/agents').catch(() => []);
+  route();
+  acknowledge();
+})();
 setInterval(refreshSide, 10000);
+setInterval(() => { if ((location.hash || '').replace('#', '') === 'monitors' && $('#modal').hidden) VIEWS.monitors($('#view-monitors')); }, 30000);

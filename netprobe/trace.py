@@ -1,3 +1,5 @@
+# Copyright (c) 2026 AST-IP Solutions Inc. All rights reserved.
+# Proprietary and confidential. Unauthorized copying, distribution or use is prohibited.
 """Traceroute / MTR-style path analysis.
 
 native  : raw ICMP socket (root / CAP_NET_RAW). Sends ICMP echo or UDP probes for every

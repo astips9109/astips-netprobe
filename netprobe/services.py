@@ -1,3 +1,5 @@
+# Copyright (c) 2026 AST-IP Solutions Inc. All rights reserved.
+# Proprietary and confidential. Unauthorized copying, distribution or use is prohibited.
 """Basic service tests. Everything is implemented with the standard library so the
 tool runs on a stock Kali install: DNS, NTP, ICMP, RADIUS (Cisco ISE), printing
 (JetDirect/PJL, IPP, LPD), Active Directory / domain controller, TCP ports."""
@@ -15,6 +17,7 @@ import statistics
 import struct
 import subprocess
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -25,6 +28,17 @@ def _stats(vals):
     return {"min": round(min(vals), 3), "avg": round(sum(vals) / len(vals), 3),
             "max": round(max(vals), 3),
             "stdev": round(statistics.pstdev(vals), 3) if len(vals) > 1 else 0.0}
+
+
+def mos(latency_ms, jitter_ms, loss_pct):
+    """Estimated voice MOS (1-4.5) from one-way latency, jitter and loss - simplified ITU-T
+    G.107 E-model as commonly used by network monitoring tools."""
+    if latency_ms is None:
+        return None
+    eff = latency_ms + 2 * (jitter_ms or 0) + 10
+    r = 93.2 - (eff / 40 if eff < 160 else (eff - 120) / 10) - 2.5 * (loss_pct or 0)
+    r = max(0.0, min(100.0, r))
+    return round(1 + 0.035 * r + 7e-6 * r * (r - 60) * (100 - r), 2)
 
 
 def system_dns():
@@ -374,8 +388,10 @@ def test_icmp(job, hosts="8.8.8.8", count=10, interval=0.5, size=56, dscp=0, tim
         loss = round(100.0 * (len(rtts) - len(ok)) / max(len(rtts), 1), 1)
         jit = (sum(abs(ok[i] - ok[i - 1]) for i in range(1, len(ok))) / (len(ok) - 1)) if len(ok) > 1 else 0
         st = "pass" if loss == 0 else ("warn" if loss < 50 else "fail")
+        st_rtt = _stats(ok)
         return {"host": h, "ip": ip, "method": method, "sent": len(rtts), "received": len(ok),
-                "loss_pct": loss, "rtt": _stats(ok), "jitter_ms": round(jit, 3),
+                "loss_pct": loss, "rtt": st_rtt, "jitter_ms": round(jit, 3),
+                "mos": mos(st_rtt["avg"] / 2, jit, loss) if ok else None,
                 "series": [round(r, 3) if r is not None else None for r in rtts], "status": st}
 
     with ThreadPoolExecutor(max_workers=min(16, len(targets) or 1)) as ex:
@@ -389,7 +405,9 @@ def test_icmp(job, hosts="8.8.8.8", count=10, interval=0.5, size=56, dscp=0, tim
     ok = [r for r in rows if r.get("received")]
     return worst, {"hosts": len(rows), "reachable": len(ok),
                    "avg_ms": _stats([r["rtt"]["avg"] for r in ok])["avg"],
-                   "max_loss_pct": max([r["loss_pct"] for r in rows], default=0)}, {"rows": rows}
+                   "max_loss_pct": max([r["loss_pct"] for r in rows], default=0),
+                   "min_mos": min([r["mos"] for r in rows if r.get("mos") is not None], default=None)}, \
+        {"rows": rows}
 
 
 # ======================================================================= RADIUS
@@ -966,5 +984,279 @@ def test_ad(job, domain="", dcs="", dns_server="", **_):
                    "healthy": len([d for d in result["dcs"] if d.get("status") == "pass"])}, result
 
 
+# ======================================================================= HTTP(S)
+def http_probe(url, method="GET", timeout=10.0, verify=True, match="", max_bytes=5 * 1024 * 1024,
+               headers=None):
+    if "://" not in url:
+        url = "https://" + url
+    u = urllib.parse.urlsplit(url)
+    https = u.scheme == "https"
+    host, port = u.hostname, u.port or (443 if https else 80)
+    path = (u.path or "/") + ("?" + u.query if u.query else "")
+    out = {"url": url, "host": host, "port": port}
+    t0 = time.perf_counter()
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    t_dns = time.perf_counter()
+    ip = infos[0][4][0]
+    out.update(ip=ip, dns_ms=round((t_dns - t0) * 1000, 2))
+    sock = socket.create_connection((ip, port), timeout=timeout)
+    t_conn = time.perf_counter()
+    out["connect_ms"] = round((t_conn - t_dns) * 1000, 2)
+    t_tls = t_conn
+    try:
+        if https:
+            ctx = ssl.create_default_context()
+            if not verify:
+                ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+            try:
+                sock = ctx.wrap_socket(sock, server_hostname=host)
+            except ssl.SSLCertVerificationError as e:
+                out["cert_error"] = e.verify_message or str(e)
+                sock.close()
+                sock = socket.create_connection((ip, port), timeout=timeout)
+                ctx2 = ssl.create_default_context()
+                ctx2.check_hostname, ctx2.verify_mode = False, ssl.CERT_NONE
+                t_conn = time.perf_counter()
+                sock = ctx2.wrap_socket(sock, server_hostname=host)
+            t_tls = time.perf_counter()
+            out["tls_ms"] = round((t_tls - t_conn) * 1000, 2)
+            out["tls_version"], out["cipher"] = sock.version(), sock.cipher()[0]
+            cert = sock.getpeercert() or _decode_der(sock.getpeercert(binary_form=True))
+            if cert:
+                exp = ssl.cert_time_to_seconds(cert["notAfter"])
+                out["cert_days_left"] = round((exp - time.time()) / 86400, 1)
+                out["cert_expires"] = cert["notAfter"]
+                out["cert_subject"] = dict(x[0] for x in cert.get("subject", ())).get("commonName")
+                out["cert_issuer"] = dict(x[0] for x in cert.get("issuer", ())).get("organizationName")
+                out["cert_san"] = [v for k, v in cert.get("subjectAltName", ())][:10]
+        req = "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: AST-IP-NetProbe/2.0\r\nAccept: */*\r\n" \
+              "Accept-Encoding: identity\r\nConnection: close\r\n" % (method, path, host)
+        for k, v in (headers or {}).items():
+            req += "%s: %s\r\n" % (k, v)
+        sock.sendall((req + "\r\n").encode())
+        t_sent = time.perf_counter()
+        first = sock.recv(65536)
+        t_first = time.perf_counter()
+        body, total = [first], len(first)
+        while total < max_bytes:
+            d = sock.recv(65536)
+            if not d:
+                break
+            body.append(d)
+            total += len(d)
+        t_end = time.perf_counter()
+    finally:
+        sock.close()
+    raw = b"".join(body)
+    head, _, payload = raw.partition(b"\r\n\r\n")
+    lines = head.decode("latin1").split("\r\n")
+    parts = lines[0].split(" ", 2)
+    out["status_code"] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+    out["reason"] = parts[2] if len(parts) > 2 else ""
+    hdrs = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            hdrs[k.strip().lower()] = v.strip()
+    out.update(server=hdrs.get("server"), content_type=hdrs.get("content-type"),
+               location=hdrs.get("location"), bytes=len(payload),
+               wait_ms=round((t_first - t_sent) * 1000, 2),
+               receive_ms=round((t_end - t_first) * 1000, 2),
+               ttfb_ms=round((t_first - t0) * 1000, 2), total_ms=round((t_end - t0) * 1000, 2),
+               throughput_kbps=round(len(raw) * 8 / max(t_end - t_first, 1e-6) / 1000, 1))
+    if match:
+        out["match_found"] = match.encode() in payload
+    return out
+
+
+def _decode_der(der):
+    """Parse a certificate we could not verify (self-signed, expired...) so expiry and
+    subject are still reported. Uses CPython's internal decoder via a temp PEM file."""
+    if not der:
+        return {}
+    import tempfile
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
+            f.write(ssl.DER_cert_to_PEM_cert(der))
+            name = f.name
+        return ssl._ssl._test_decode_cert(name)  # noqa - private but stable since py2.7
+    except Exception:  # noqa
+        return {}
+    finally:
+        try:
+            os.unlink(name)
+        except (OSError, UnboundLocalError):
+            pass
+
+
+def _status_ok(code, spec):
+    for part in str(spec or "200-399").split(","):
+        part = part.strip()
+        if "-" in part:
+            a, b = part.split("-", 1)
+            if int(a) <= code <= int(b):
+                return True
+        elif part.isdigit() and int(part) == code:
+            return True
+    return False
+
+
+def test_http(job, urls="", method="GET", expect_status="200-399", verify_tls=True, match="",
+              timeout=10, warn_ms=2000, **_):
+    rows, worst = [], "pass"
+    for url in [x for x in re.split(r"[\s,]+", urls) if x]:
+        try:
+            r = http_probe(url, method, float(timeout), bool(verify_tls), match)
+        except (OSError, ssl.SSLError, ValueError) as e:
+            r = {"url": url, "error": str(e) or type(e).__name__}
+        problems = []
+        if r.get("error"):
+            problems.append(r["error"])
+        else:
+            if r.get("status_code") is None or not _status_ok(r["status_code"], expect_status):
+                problems.append("HTTP %s not in %s" % (r.get("status_code"), expect_status))
+            if r.get("cert_error"):
+                problems.append("certificate: %s" % r["cert_error"])
+            if match and not r.get("match_found"):
+                problems.append("content %r not found" % match)
+        warns = []
+        if r.get("cert_days_left") is not None and r["cert_days_left"] < 30:
+            warns.append("certificate expires in %.0f days" % r["cert_days_left"])
+        if r.get("total_ms") and r["total_ms"] > float(warn_ms):
+            warns.append("slow response %.0f ms" % r["total_ms"])
+        r["status"] = "fail" if problems else ("warn" if warns else "pass")
+        r["problems"] = problems + warns
+        rows.append(r)
+        job.log("%s -> %s %s ms %s" % (url, r.get("status_code"), r.get("total_ms"), "; ".join(r["problems"])))
+        if r["status"] == "fail" or (r["status"] == "warn" and worst == "pass"):
+            worst = r["status"]
+    ok = [r for r in rows if not r.get("error")]
+    tot = [r["total_ms"] for r in ok if r.get("total_ms") is not None]
+    return worst, {"urls": len(rows), "ok": len([r for r in rows if r["status"] != "fail"]),
+                   "avg_total_ms": _stats(tot)["avg"], "max_total_ms": _stats(tot)["max"],
+                   "avg_ttfb_ms": _stats([r.get("ttfb_ms") for r in ok])["avg"],
+                   "min_cert_days": min([r["cert_days_left"] for r in ok if r.get("cert_days_left") is not None],
+                                        default=None)}, {"rows": rows}
+
+
+# ======================================================================= Path MTU
+IP_MTU_DISCOVER, IP_PMTUDISC_PROBE, IP_MTU = 10, 3, 14
+
+
+def pmtu_probe(ip, size, timeout, sock, raw, ident, seq):
+    """Send a DF ICMP echo of total IP length `size`. -> ('ok'|'frag'|'timeout'|'local', mtu, frm)"""
+    payload = b"\x00" * max(0, size - 28)
+    hdr = struct.pack("!BBHHH", 8, 0, 0, ident, seq)
+    pkt = struct.pack("!BBHHH", 8, 0, _cksum(hdr + payload), ident, seq) + payload
+    try:
+        sock.sendto(pkt, (ip, 0))
+    except OSError as e:
+        if e.errno == 90:  # EMSGSIZE: bigger than local interface / cached PMTU
+            return "local", None, None
+        raise
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        sock.settimeout(max(0.01, deadline - time.time()))
+        try:
+            data, addr = sock.recvfrom(65535)
+        except socket.timeout:
+            break
+        if raw:
+            data = data[(data[0] & 0x0F) * 4:]
+        if len(data) < 8:
+            continue
+        typ, code = data[0], data[1]
+        if typ == 0 and struct.unpack_from("!H", data, 6)[0] == seq:
+            return "ok", None, addr[0]
+        if typ == 3 and code == 4 and len(data) >= 36:
+            inner = data[8:]
+            iihl = (inner[0] & 0x0F) * 4
+            if socket.inet_ntoa(inner[16:20]) == ip and struct.unpack_from("!H", inner, iihl + 6)[0] == seq:
+                return "frag", struct.unpack_from("!H", data, 6)[0], addr[0]
+    return "timeout", None, None
+
+
+def test_mtu(job, hosts="", max_mtu=9000, timeout=1.0, **_):
+    rows, worst = [], "pass"
+    for h in [x for x in re.split(r"[\s,]+", hosts) if x]:
+        try:
+            ip = socket.gethostbyname(h)
+        except OSError as e:
+            rows.append({"host": h, "status": "fail", "error": str(e)})
+            worst = "fail"
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.connect((ip, 9))
+            try:
+                iface_mtu = u.getsockopt(socket.IPPROTO_IP, IP_MTU)
+            except OSError:
+                iface_mtu = 1500
+        sock, raw = icmp_socket()
+        sock.setsockopt(socket.IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE)
+        ident, seq = os.getpid() & 0xFFFF, 0
+        hi = min(int(max_mtu), iface_mtu)
+        steps, frag_from, black_hole, reachable = [], None, False, False
+        # baseline: small packet must get through
+        for _try in range(2):
+            seq += 1
+            res, _m, _f = pmtu_probe(ip, 84, float(timeout), sock, raw, ident, seq)
+            if res == "ok":
+                reachable = True
+                break
+        if reachable:
+            # try full interface MTU first (common case: 1 probe)
+            cand = hi
+            lo_ok = 84
+            while lo_ok < hi:
+                res = None
+                for _try in range(2):
+                    seq += 1
+                    res, nh, frm = pmtu_probe(ip, cand, float(timeout), sock, raw, ident, seq)
+                    if res != "timeout":
+                        break
+                steps.append({"size": cand, "result": res, "next_hop_mtu": nh, "from": frm})
+                if res == "ok":
+                    lo_ok = cand
+                    if cand == hi:
+                        break
+                elif res == "frag" and nh and nh < cand:
+                    frag_from = frm
+                    hi = nh
+                else:
+                    if res == "timeout":
+                        black_hole = True
+                    hi = cand - 1
+                cand = hi if res == "frag" else (lo_ok + hi + 1) // 2
+                if cand <= lo_ok:
+                    break
+            path_mtu = lo_ok
+        else:
+            path_mtu = None
+        sock.close()
+        row = {"host": h, "ip": ip, "interface_mtu": iface_mtu, "path_mtu": path_mtu,
+               "frag_needed_from": frag_from, "steps": steps, "reachable": reachable,
+               "black_hole_suspected": bool(black_hole and not frag_from and path_mtu and path_mtu < iface_mtu)}
+        if not reachable:
+            row.update(status="fail", error="no ICMP echo reply - host unreachable or ICMP filtered")
+        elif path_mtu < 1500 and path_mtu < iface_mtu:
+            row["status"] = "warn"
+            row["hint"] = ("Path MTU %d is below 1500 - typical of tunnels/VPN/PPPoE. Ensure TCP MSS "
+                           "clamping (MSS %d) on the tunnel edge%s." % (
+                               path_mtu, path_mtu - 40,
+                               "; no ICMP fragmentation-needed was received - PMTUD black hole likely"
+                               if row["black_hole_suspected"] else ""))
+        else:
+            row["status"] = "pass"
+        rows.append(row)
+        job.log("%s: interface MTU %s, path MTU %s %s" % (h, iface_mtu, path_mtu,
+                                                         "(reported by %s)" % frag_from if frag_from else ""))
+        if row["status"] == "fail" or (row["status"] == "warn" and worst == "pass"):
+            worst = row["status"]
+    return worst, {"hosts": len(rows),
+                   "min_path_mtu": min([r["path_mtu"] for r in rows if r.get("path_mtu")], default=None),
+                   "black_holes": len([r for r in rows if r.get("black_hole_suspected")])}, {"rows": rows}
+
+
 SERVICE_TESTS = {"dns": test_dns, "ntp": test_ntp, "icmp": test_icmp, "radius": test_radius,
-                 "print": test_print, "ad": test_ad, "ports": test_ports}
+                 "print": test_print, "ad": test_ad, "ports": test_ports, "http": test_http,
+                 "mtu": test_mtu}

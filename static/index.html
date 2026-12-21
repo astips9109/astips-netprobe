@@ -1,37 +1,66 @@
 <!DOCTYPE html>
+<!-- Copyright (c) 2026 AST-IP Solutions Inc. All rights reserved. Proprietary and confidential. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NetProbe</title>
+<meta name="copyright" content="AST-IP Solutions Inc.">
+<title>AST-IP NetProbe</title>
 <link rel="stylesheet" href="/static/app.css">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='6' cy='16' r='4' fill='%23338ced'/><circle cx='26' cy='8' r='4' fill='%2300a888'/><circle cx='26' cy='24' r='4' fill='%23e76624'/><path d='M6 16 26 8M6 16 26 24' stroke='%239c9c9c' stroke-width='2'/></svg>">
+<link rel="icon" type="image/png" href="/static/favicon.png">
 </head>
 <body>
 <aside class="side">
-  <div class="brand"><svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true"><circle cx="6" cy="16" r="4" fill="#338ced"/><circle cx="26" cy="8" r="4" fill="#00a888"/><circle cx="26" cy="24" r="4" fill="#e76624"/><path d="M6 16 26 8M6 16 26 24" stroke="#9c9c9c" stroke-width="2"/></svg><span>NetProbe</span></div>
+  <a class="brand" href="#dashboard" title="AST-IP Solutions Inc.">
+    <img src="/static/logo.png" alt="AST-IP Solutions">
+    <span class="product">NetProbe <small id="ver"></small></span>
+  </a>
   <nav id="nav">
+    <div class="nav-group">Overview</div>
     <a data-view="dashboard" href="#dashboard">Dashboard</a>
+    <a data-view="monitors" href="#monitors">Monitors</a>
+    <a data-view="alerts" href="#alerts">Alerts <span class="badge" id="alertBadge" hidden></span></a>
+    <div class="nav-group">Tests</div>
     <a data-view="perf" href="#perf">Throughput</a>
     <a data-view="services" href="#services">Service tests</a>
-    <a data-view="qos" href="#qos">QoS / DSCP</a>
+    <a data-view="qos" href="#qos">QoS / Voice</a>
     <a data-view="trace" href="#trace">Traceroute</a>
+    <div class="nav-group">Analysis</div>
     <a data-view="topology" href="#topology">Network map</a>
     <a data-view="reports" href="#reports">Reports</a>
+    <div class="nav-group">Manage</div>
+    <a data-view="agents" href="#agents">Agents</a>
+    <a data-view="about" href="#about">About &amp; legal</a>
   </nav>
   <div class="side-foot" id="sideFoot"></div>
 </aside>
 <main id="main">
+  <div class="print-head"><img src="/static/logo.png" alt="AST-IP Solutions"></div>
   <section id="view-dashboard" class="view"></section>
+  <section id="view-monitors" class="view"></section>
+  <section id="view-alerts" class="view"></section>
   <section id="view-perf" class="view"></section>
   <section id="view-services" class="view"></section>
   <section id="view-qos" class="view"></section>
   <section id="view-trace" class="view"></section>
   <section id="view-topology" class="view"></section>
   <section id="view-reports" class="view"></section>
+  <section id="view-agents" class="view"></section>
+  <section id="view-about" class="view"></section>
+  <footer class="legal-foot">
+    &copy; 2026 AST-IP Solutions Inc. All rights reserved. NetProbe is proprietary software and the property of
+    AST-IP Solutions Inc. For use by authorized personnel on networks they are permitted to test.
+    <a href="#about">Legal notice</a>
+  </footer>
 </main>
 <div id="tooltip" class="tooltip" hidden></div>
 <div id="modal" class="modal" hidden><div class="modal-box"><button class="btn ghost modal-x" id="modalClose" aria-label="Close">✕</button><div id="modalBody"></div></div></div>
+<div id="ack" class="modal" hidden><div class="modal-box ack-box">
+  <img src="/static/logo.png" alt="AST-IP Solutions" class="ack-logo">
+  <h2>Authorized use only</h2>
+  <div id="ackText" class="legal-text"></div>
+  <div class="actions"><button class="btn primary" id="ackOk">I am authorized &mdash; accept and continue</button></div>
+</div></div>
 <script src="/static/app.js"></script>
 </body>
 </html>
